@@ -30,7 +30,7 @@ static bool ipv8_la_match(__be32 a, __be32 b, u8 prefix_len)
 }
 
 int ipv8_fib_add(__be32 rn, __be32 la, u8 prefix_len, u8 fwd_mode,
-		 int oif, __be32 gw_la)
+		 int oif, __be32 gw_la, __be32 tunnel_v4_dst)
 {
 	struct ipv8_route *rt, *cur;
 	unsigned long flags;
@@ -51,6 +51,7 @@ int ipv8_fib_add(__be32 rn, __be32 la, u8 prefix_len, u8 fwd_mode,
 	rt->fwd_mode = fwd_mode;
 	rt->oif = oif;
 	rt->gw_la = gw_la;
+	rt->tunnel_v4_dst = tunnel_v4_dst;
 
 	spin_lock_irqsave(&ipv8_fib_lock, flags);
 	list_for_each_entry(cur, &ipv8_fib, list) {
@@ -74,27 +75,21 @@ int ipv8_fib_add(__be32 rn, __be32 la, u8 prefix_len, u8 fwd_mode,
 
 int ipv8_fib_del(__be32 rn, __be32 la, u8 prefix_len)
 {
-	struct ipv8_route *rt, *tmp;
-	LIST_HEAD(removed);
+	struct ipv8_route *rt;
 	unsigned long flags;
 	int err = -ENOENT;
 
 	spin_lock_irqsave(&ipv8_fib_lock, flags);
-	list_for_each_entry_safe(rt, tmp, &ipv8_fib, list) {
+	list_for_each_entry(rt, &ipv8_fib, list) {
 		if (rt->rn == rn && rt->la == la && rt->prefix_len == prefix_len) {
-			list_del_init(&rt->list);
-			list_add(&rt->list, &removed);
+			list_del_rcu(&rt->list);
 			ipv8_fib_routes--;
+			kfree_rcu(rt, rcu);
 			err = 0;
 			break;
 		}
 	}
 	spin_unlock_irqrestore(&ipv8_fib_lock, flags);
-
-	list_for_each_entry_safe(rt, tmp, &removed, list) {
-		list_del_init(&rt->list);
-		kfree_rcu(rt, rcu);
-	}
 
 	return err;
 }
@@ -131,19 +126,15 @@ unsigned int ipv8_fib_count(void)
 void ipv8_fib_flush(void)
 {
 	struct ipv8_route *rt, *tmp;
-	LIST_HEAD(removed);
 	unsigned long flags;
 
 	spin_lock_irqsave(&ipv8_fib_lock, flags);
 	list_for_each_entry_safe(rt, tmp, &ipv8_fib, list) {
-		list_del_init(&rt->list);
-		list_add(&rt->list, &removed);
+		list_del_rcu(&rt->list);
+		kfree_rcu(rt, rcu);
 	}
 	ipv8_fib_routes = 0;
 	spin_unlock_irqrestore(&ipv8_fib_lock, flags);
 
-	list_for_each_entry_safe(rt, tmp, &removed, list) {
-		list_del_init(&rt->list);
-		kfree_rcu(rt, rcu);
-	}
+	rcu_barrier();
 }

@@ -28,6 +28,8 @@ enum {
 	IPV8_STAT_TX_PKTS,
 	IPV8_STAT_TX_BYTES,
 	IPV8_STAT_FWD_PKTS,
+	IPV8_STAT_RX_TUN_PKTS,
+	IPV8_STAT_TX_TUN_PKTS,
 };
 
 /* Forwarding decision for a matched route. */
@@ -42,6 +44,7 @@ struct ipv8_route {
 	u8 fwd_mode;			/* IPV8_FWD_NATIVE | IPV8_FWD_VRF */
 	int oif;			/* output ifindex, 0 = any */
 	__be32 gw_la;			/* next-hop local address */
+	__be32 tunnel_v4_dst;		/* outer IPv4 tunnel destination, 0 = none */
 };
 
 struct ipv8_stats {
@@ -52,6 +55,8 @@ struct ipv8_stats {
 	atomic64_t tx_packets;
 	atomic64_t tx_bytes;
 	atomic64_t fwd_packets;
+	atomic64_t rx_tun_packets;
+	atomic64_t tx_tun_packets;
 };
 
 extern struct ipv8_stats ipv8_stats;
@@ -59,7 +64,7 @@ extern struct genl_family ipv8_genl_family;
 
 /* kernel/ipv8_fib.c */
 int ipv8_fib_add(__be32 rn, __be32 la, u8 prefix_len, u8 fwd_mode,
-		 int oif, __be32 gw_la);
+		 int oif, __be32 gw_la, __be32 tunnel_v4_dst);
 int ipv8_fib_del(__be32 rn, __be32 la, u8 prefix_len);
 struct ipv8_route *ipv8_fib_lookup(__be32 rn, __be32 la);
 void ipv8_fib_flush(void);
@@ -76,5 +81,12 @@ void ipv8_genl_exit(void);
 
 /* kernel/ipv8_main.c */
 int ipv8_hdr_csum_ok(const struct sk_buff *skb, unsigned int hlen);
+int ipv8_rcv_skb(struct sk_buff *skb);
+__sum16 ipv8_hdr_calc_csum(struct ipv8hdr *iph, unsigned int hlen);
+
+/* kernel/ipv8_tunnel.c */
+int ipv8_tunnel_init(void);
+void ipv8_tunnel_exit(void);
+int ipv8_tunnel_xmit(struct sk_buff *skb, __be32 dst_v4);
 
 #endif /* _IPV8_INTERNAL_H */

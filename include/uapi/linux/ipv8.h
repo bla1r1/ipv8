@@ -34,6 +34,11 @@
 
 /* Protocol constants */
 #define ETH_P_IPV8		0x8080
+/*
+ * Experimental protocol number for IPv8-in-IPv4 tunneling. 253 is used here
+ * pending an official IANA assignment (draft-thain-ipv8-03 section 11.8).
+ */
+#define IPPROTO_IPV8		253
 #define IPV8_VERSION		8
 #define IPV8_MIN_IHL		7
 #define IPV8_MIN_HDR_LEN	28
@@ -79,6 +84,7 @@ enum {
 	IPV8_ATTR_FWD_MODE,	/* be32, IPV8_FWD_* */
 	IPV8_ATTR_IFINDEX,	/* be32 */
 	IPV8_ATTR_FLAGS,	/* be32 */
+	IPV8_ATTR_TUNNEL_V4,	/* be32, outer IPv4 tunnel destination */
 	__IPV8_ATTR_MAX
 };
 

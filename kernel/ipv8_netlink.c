@@ -15,6 +15,7 @@ static const struct nla_policy ipv8_policy[IPV8_ATTR_MAX + 1] = {
 	[IPV8_ATTR_FWD_MODE]	= { .type = NLA_U32 },
 	[IPV8_ATTR_IFINDEX]	= { .type = NLA_U32 },
 	[IPV8_ATTR_FLAGS]	= { .type = NLA_U32 },
+	[IPV8_ATTR_TUNNEL_V4]	= { .type = NLA_U32 },
 	[IPV8_ATTR_TTL]		= { .type = NLA_U8 },
 	[IPV8_ATTR_TOS]		= { .type = NLA_U8 },
 	[IPV8_ATTR_PROTOCOL]	= { .type = NLA_U8 },
@@ -27,7 +28,7 @@ static const struct nla_policy ipv8_policy[IPV8_ATTR_MAX + 1] = {
 static int ipv8_route_add(struct sk_buff *skb, struct genl_info *info)
 {
 	struct ipv8_addr src = { }, dst = { };
-	__be32 rn = 0, la = 0, gw_la = 0;
+	__be32 rn = 0, la = 0, gw_la = 0, tunnel_v4_dst = 0;
 	u32 prefix = 0, mode = IPV8_FWD_NATIVE, oif = 0;
 	int err;
 
@@ -48,6 +49,8 @@ static int ipv8_route_add(struct sk_buff *skb, struct genl_info *info)
 		mode = nla_get_u32(info->attrs[IPV8_ATTR_FWD_MODE]);
 	if (info->attrs[IPV8_ATTR_IFINDEX])
 		oif = nla_get_u32(info->attrs[IPV8_ATTR_IFINDEX]);
+	if (info->attrs[IPV8_ATTR_TUNNEL_V4])
+		tunnel_v4_dst = nla_get_be32(info->attrs[IPV8_ATTR_TUNNEL_V4]);
 
 	if (!rn)
 		rn = dst.rn;
@@ -56,7 +59,8 @@ static int ipv8_route_add(struct sk_buff *skb, struct genl_info *info)
 	if (!gw_la)
 		gw_la = src.la;
 
-	err = ipv8_fib_add(rn, la, (u8)prefix, (u8)mode, (int)oif, gw_la);
+	err = ipv8_fib_add(rn, la, (u8)prefix, (u8)mode, (int)oif, gw_la,
+			   tunnel_v4_dst);
 	return err ? err : 0;
 }
 
@@ -91,6 +95,8 @@ static int ipv8_stat_get(struct sk_buff *skb, struct genl_info *info)
 		{ IPV8_STAT_TX_PKTS,		&ipv8_stats.tx_packets },
 		{ IPV8_STAT_TX_BYTES,		&ipv8_stats.tx_bytes },
 		{ IPV8_STAT_FWD_PKTS,		&ipv8_stats.fwd_packets },
+		{ IPV8_STAT_RX_TUN_PKTS,	&ipv8_stats.rx_tun_packets },
+		{ IPV8_STAT_TX_TUN_PKTS,	&ipv8_stats.tx_tun_packets },
 	};
 	struct sk_buff *msg;
 	void *hdr;

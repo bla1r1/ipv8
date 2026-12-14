@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0
-/* IPv8 (draft-thain-ipv8-03) protocol core: RX path and module glue. */
+/* IPv8 (draft-thain-ipv8-03) protocol core: RX path, IPv4 fallback, and module glue. */
 #include <linux/module.h>
 #include <linux/kernel.h>
 #include <linux/skbuff.h>
 #include <linux/netdevice.h>
 #include <linux/ip.h>
+#include <net/ip.h>
 #include <linux/if_ether.h>
 #include <uapi/linux/ipv8.h>
 #include "ipv8_internal.h"
@@ -34,12 +35,69 @@ int ipv8_hdr_csum_ok(const struct sk_buff *skb, unsigned int hlen)
 	return ip_fast_csum((const void *)&buf, hlen / 4) == 0;
 }
 
-static int ipv8_rcv(struct sk_buff *skb, struct net_device *dev,
-		    struct packet_type *pt, struct net_device *orig_dev)
+__sum16 ipv8_hdr_calc_csum(struct ipv8hdr *iph, unsigned int hlen)
+{
+	iph->check = 0;
+	return ip_fast_csum((const void *)iph, hlen / 4);
+}
+
+/*
+ * IPv4-compatible fallback (draft-thain-ipv8-03 §7.2):
+ * Strip the 8-byte route-number block (converting 28B IPv8 header with RN=0
+ * into a standard 20B IPv4 header) and re-inject into Linux's IPv4 stack.
+ */
+static int ipv8_v4_fallback(struct sk_buff *skb, unsigned int hlen)
+{
+	struct ipv8hdr old;
+	struct iphdr *ip4;
+
+	if (!skb->dev || skb_ensure_writable(skb, hlen)) {
+		atomic64_inc(&ipv8_stats.rx_dropped);
+		kfree_skb(skb);
+		return NET_RX_DROP;
+	}
+
+	old = *ipv8_hdr(skb);
+	skb_scrub_packet(skb, false);
+	skb_pull(skb, 8);
+
+	ip4 = (struct iphdr *)skb->data;
+	ip4->version	= 4;
+	ip4->ihl	= ipv8_hdrlen(&old) - 2;
+	ip4->tos	= old.tos;
+	ip4->tot_len	= htons(ntohs(old.tot_len) - 8);
+	ip4->id		= old.id;
+	ip4->frag_off	= old.frag_off;
+	ip4->ttl	= old.ttl;
+	ip4->protocol	= old.protocol;
+	ip4->saddr	= old.saddr_la;
+	ip4->daddr	= old.daddr_la;
+	ip4->check	= 0;
+	ip_send_check(ip4);
+
+	skb->protocol = htons(ETH_P_IP);
+	skb->pkt_type = PACKET_HOST;
+	skb->ip_summed = CHECKSUM_NONE;
+	skb_reset_mac_header(skb);
+	skb_reset_network_header(skb);
+	skb_set_transport_header(skb, ip4->ihl * 4);
+
+	netif_rx(skb);
+	return NET_RX_SUCCESS;
+}
+
+int ipv8_rcv_skb(struct sk_buff *skb)
 {
 	struct ipv8hdr *iph;
 	struct ipv8_route *rt;
 	unsigned int hlen;
+	u8 fwd_mode;
+	int oif;
+	__be32 tunnel_v4_dst;
+
+	skb = skb_share_check(skb, GFP_ATOMIC);
+	if (!skb)
+		return NET_RX_DROP;
 
 	if (unlikely(!pskb_may_pull(skb, IPV8_MIN_HDR_LEN)))
 		goto drop;
@@ -51,6 +109,9 @@ static int ipv8_rcv(struct sk_buff *skb, struct net_device *dev,
 	hlen = ipv8_hdr_len(iph);
 	if (unlikely(ipv8_hdrlen(iph) < IPV8_MIN_IHL || hlen > skb->len))
 		goto drop;
+	if (unlikely(!pskb_may_pull(skb, hlen)))
+		goto drop;
+	iph = ipv8_hdr(skb);
 	if (unlikely(ntohs(iph->tot_len) < hlen))
 		goto drop;
 	if (unlikely(!ipv8_hdr_csum_ok(skb, hlen)))
@@ -60,25 +121,66 @@ static int ipv8_rcv(struct sk_buff *skb, struct net_device *dev,
 	atomic64_add(skb->len, &ipv8_stats.rx_bytes);
 
 	/* IPv4-compatible form: both route numbers are zero. */
-	if (!iph->saddr_rn && !iph->daddr_rn)
+	if (!iph->saddr_rn && !iph->daddr_rn) {
 		atomic64_inc(&ipv8_stats.rx_v4_compat);
+		return ipv8_v4_fallback(skb, hlen);
+	}
 
-	rt = ipv8_fib_lookup(iph->daddr_rn, iph->daddr_la);
-	if (!rt)
-		goto drop;
 	if (unlikely(iph->ttl <= 1))
 		goto drop;
 
-	iph->ttl--;
+	rcu_read_lock();
+	rt = ipv8_fib_lookup(iph->daddr_rn, iph->daddr_la);
+	if (!rt) {
+		rcu_read_unlock();
+		goto drop;
+	}
+	fwd_mode = rt->fwd_mode;
+	oif = rt->oif;
+	tunnel_v4_dst = rt->tunnel_v4_dst;
+	rcu_read_unlock();
 
-	if (rt->fwd_mode == IPV8_FWD_VRF)
+	if (fwd_mode == IPV8_FWD_VRF)
 		goto drop;	/* VRF forwarding: later milestone */
 
+	if (unlikely(skb_ensure_writable(skb, hlen)))
+		goto drop;
+	iph = ipv8_hdr(skb);
+	iph->ttl--;
+	iph->check = ipv8_hdr_calc_csum(iph, hlen);
+
 	atomic64_inc(&ipv8_stats.fwd_packets);
+
+	if (tunnel_v4_dst) {
+		ipv8_tunnel_xmit(skb, tunnel_v4_dst);
+		return NET_RX_SUCCESS;
+	}
+
+	if (oif > 0) {
+		struct net_device *out;
+
+		rcu_read_lock();
+		out = dev_get_by_index_rcu(&init_net, oif);
+		if (out) {
+			skb_scrub_packet(skb, false);
+			skb->dev = out;
+			dev_queue_xmit(skb);
+			rcu_read_unlock();
+			return NET_RX_SUCCESS;
+		}
+		rcu_read_unlock();
+	}
+
 drop:
 	atomic64_inc(&ipv8_stats.rx_dropped);
 	kfree_skb(skb);
 	return NET_RX_DROP;
+}
+
+static int ipv8_rcv(struct sk_buff *skb, struct net_device *dev,
+		    struct packet_type *pt, struct net_device *orig_dev)
+{
+	return ipv8_rcv_skb(skb);
 }
 
 static struct packet_type ipv8_packet_type = {
@@ -114,6 +216,13 @@ static int __init ipv8_init(void)
 		return err;
 	}
 
+	err = ipv8_tunnel_init();
+	if (err) {
+		ipv8_dev_exit();
+		ipv8_genl_exit();
+		return err;
+	}
+
 	dev_add_pack(&ipv8_packet_type);
 	pr_info("ipv8: loaded (ETH_P_IPV8 0x%04x, hdr %u bytes)\n",
 		ETH_P_IPV8, (unsigned int)IPV8_MIN_HDR_LEN);
@@ -123,6 +232,7 @@ static int __init ipv8_init(void)
 static void __exit ipv8_exit(void)
 {
 	dev_remove_pack(&ipv8_packet_type);
+	ipv8_tunnel_exit();
 	ipv8_dev_exit();
 	ipv8_genl_exit();
 	ipv8_fib_flush();

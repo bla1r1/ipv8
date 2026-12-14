@@ -12,14 +12,17 @@ static struct net_device *ipv8_dev;
 
 static netdev_tx_t ipv8_xmit(struct sk_buff *skb, struct net_device *dev)
 {
-	struct ipv8hdr *iph;
+	struct ipv8hdr _iph, *iph;
 	struct ipv8_route *rt;
 	unsigned int hlen;
+	u8 fwd_mode;
+	int oif;
+	__be32 tunnel_v4_dst;
 
-	if (skb_headroom(skb) < 0 || skb->len < IPV8_MIN_HDR_LEN)
+	if (skb->len < IPV8_MIN_HDR_LEN)
 		goto drop;
 
-	iph = skb_header_pointer(skb, 0, sizeof(*iph), NULL);
+	iph = skb_header_pointer(skb, 0, sizeof(_iph), &_iph);
 	if (!iph)
 		goto drop;
 
@@ -34,22 +37,35 @@ static netdev_tx_t ipv8_xmit(struct sk_buff *skb, struct net_device *dev)
 	if (!ipv8_hdr_csum_ok(skb, hlen))
 		goto drop;
 
+	rcu_read_lock();
 	rt = ipv8_fib_lookup(iph->daddr_rn, iph->daddr_la);
-	if (!rt)
+	if (!rt) {
+		rcu_read_unlock();
 		goto drop;
+	}
+	fwd_mode = rt->fwd_mode;
+	oif = rt->oif;
+	tunnel_v4_dst = rt->tunnel_v4_dst;
+	rcu_read_unlock();
 
 	atomic64_inc(&ipv8_stats.tx_packets);
 	atomic64_add(skb->len, &ipv8_stats.tx_bytes);
 
-	if (rt->fwd_mode == IPV8_FWD_VRF)
+	if (fwd_mode == IPV8_FWD_VRF)
 		goto drop;	/* VRF forwarding is a later milestone */
 
-	if (rt->oif > 0) {
+	if (tunnel_v4_dst != 0) {
+		ipv8_tunnel_xmit(skb, tunnel_v4_dst);
+		return NETDEV_TX_OK;
+	}
+
+	if (oif > 0) {
 		struct net_device *out;
 
 		rcu_read_lock();
-		out = dev_get_by_index_rcu(dev_net(dev), rt->oif);
+		out = dev_get_by_index_rcu(dev_net(dev), oif);
 		if (out && out != dev) {
+			skb_scrub_packet(skb, false);
 			skb->dev = out;
 			dev_queue_xmit(skb);
 			rcu_read_unlock();

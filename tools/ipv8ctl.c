@@ -22,6 +22,7 @@ static void usage(void)
 		"usage:\n"
 		"  ipv8ctl addr parse <RN-LA[/len]>\n"
 		"  ipv8ctl route add <RN-LA[/len]> [dev <ifname>] [mode native|vrf]\n"
+		"                  [via4 <ipv4>]\n"
 		"  ipv8ctl route del <RN-LA[/len]>\n"
 		"  ipv8ctl stats\n");
 }
@@ -238,6 +239,8 @@ static int cmd_route_add(int fd, uint16_t fam, int argc, char **argv)
 	struct nlmsghdr *n;
 	struct ipv8_parsed p;
 	uint32_t ifindex = 0, mode = IPV8_FWD_NATIVE;
+	uint32_t via4 = 0;
+	bool has_via4 = false;
 	int i;
 
 	if (argc < 1 || !ipv8_prefix_parse(argv[0], &p)) {
@@ -263,6 +266,13 @@ static int cmd_route_add(int fd, uint16_t fam, int argc, char **argv)
 				fprintf(stderr, "ipv8ctl: bad mode '%s'\n", argv[i]);
 				return -1;
 			}
+		} else if (!strcmp(argv[i], "via4") && i + 1 < argc) {
+			if (!ipv8_la_parse(argv[++i], &via4)) {
+				fprintf(stderr, "ipv8ctl: bad ipv4 address '%s'\n",
+					argv[i]);
+				return -1;
+			}
+			has_via4 = true;
 		} else {
 			fprintf(stderr, "ipv8ctl: unexpected argument '%s'\n",
 				argv[i]);
@@ -277,6 +287,8 @@ static int cmd_route_add(int fd, uint16_t fam, int argc, char **argv)
 	add_u32(n, IPV8_ATTR_PREFIX, p.has_prefix ? p.prefix_len : 32u);
 	add_u32(n, IPV8_ATTR_FWD_MODE, mode);
 	add_u32(n, IPV8_ATTR_IFINDEX, ifindex);
+	if (has_via4)
+		add_be32(n, IPV8_ATTR_TUNNEL_V4, via4);
 	if (nl_send(fd, n))
 		return -1;
 	if (nl_recv(fd, n->nlmsg_seq, buf, sizeof(buf)) < 0)
@@ -316,6 +328,8 @@ enum {
 	IPV8_STAT_TX_PKTS,
 	IPV8_STAT_TX_BYTES,
 	IPV8_STAT_FWD_PKTS,
+	IPV8_STAT_RX_TUN_PKTS,
+	IPV8_STAT_TX_TUN_PKTS,
 };
 
 static void stat_cb(uint16_t type, const void *data, size_t len, void *ctx)
@@ -347,6 +361,12 @@ static void stat_cb(uint16_t type, const void *data, size_t len, void *ctx)
 		break;
 	case IPV8_STAT_FWD_PKTS:
 		printf("fwd_packets:   %llu\n", (unsigned long long)val);
+		break;
+	case IPV8_STAT_RX_TUN_PKTS:
+		printf("rx_tun_pkts:   %llu\n", (unsigned long long)val);
+		break;
+	case IPV8_STAT_TX_TUN_PKTS:
+		printf("tx_tun_pkts:   %llu\n", (unsigned long long)val);
 		break;
 	default:
 		break;

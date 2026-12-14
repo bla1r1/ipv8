@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: GPL-2.0
+/* IPv8-over-IPv4 tunnel: encapsulation and decapsulation (draft-thain-ipv8-03 §8.6, §11.8). */
+#include <linux/module.h>
+#include <linux/skbuff.h>
+#include <linux/ip.h>
+#include <linux/netdevice.h>
+#include <net/ip.h>
+#include <net/ip_tunnels.h>
+#include <net/protocol.h>
+#include <net/route.h>
+#include <net/flow.h>
+#include "ipv8_internal.h"
+
+/* Decapsulation: an IPv4 payload carrying IPPROTO_IPV8. */
+static int ipv8_ip4_rcv(struct sk_buff *skb)
+{
+	if (!pskb_may_pull(skb, IPV8_MIN_HDR_LEN)) {
+		kfree_skb(skb);
+		return NET_RX_DROP;
+	}
+
+	skb_scrub_packet(skb, false);
+	skb_reset_network_header(skb);
+	skb->protocol = htons(ETH_P_IPV8);
+	atomic64_inc(&ipv8_stats.rx_tun_packets);
+
+	return ipv8_rcv_skb(skb);
+}
+
+static struct net_protocol ipv8_ip4_protocol = {
+	.handler	= ipv8_ip4_rcv,
+	.no_policy	= 1,
+};
+
+/*
+ * Encapsulation: wrap an IPv8 packet in a plain IPv4 header via the kernel's
+ * iptunnel_xmit() helper (which scrubs skb/IPCB, sets dst, and calls ip_local_out).
+ * Always consumes @skb.
+ */
+int ipv8_tunnel_xmit(struct sk_buff *skb, __be32 dst_v4)
+{
+	struct flowi4 fl4 = { };
+	struct rtable *rt;
+	int err;
+
+	fl4.daddr = dst_v4;
+	fl4.flowi4_proto = IPPROTO_IPV8;
+
+	rt = ip_route_output_key(&init_net, &fl4);
+	if (IS_ERR(rt)) {
+		err = PTR_ERR(rt);
+		kfree_skb(skb);
+		return err;
+	}
+
+	err = skb_cow_head(skb, sizeof(struct iphdr) + LL_MAX_HEADER);
+	if (err) {
+		ip_rt_put(rt);
+		kfree_skb(skb);
+		return err;
+	}
+
+	skb_reset_inner_headers(skb);
+	atomic64_inc(&ipv8_stats.tx_tun_packets);
+	iptunnel_xmit(NULL, rt, skb, fl4.saddr, dst_v4, IPPROTO_IPV8,
+		      0, 64, 0, false, 0);
+	return 0;
+}
+
+int ipv8_tunnel_init(void)
+{
+	return inet_add_protocol(&ipv8_ip4_protocol, IPPROTO_IPV8);
+}
+
+void ipv8_tunnel_exit(void)
+{
+	inet_del_protocol(&ipv8_ip4_protocol, IPPROTO_IPV8);
+}
