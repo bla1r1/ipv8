@@ -88,11 +88,11 @@ drop:
 static void ipv8_get_stats64(struct net_device *dev,
 			     struct rtnl_link_stats64 *st)
 {
-	st->rx_packets = (u32)atomic64_read(&ipv8_stats.rx_packets);
-	st->rx_bytes = (u32)atomic64_read(&ipv8_stats.rx_bytes);
-	st->tx_packets = (u32)atomic64_read(&ipv8_stats.tx_packets);
-	st->tx_bytes = (u32)atomic64_read(&ipv8_stats.tx_bytes);
-	st->rx_dropped = (u32)atomic64_read(&ipv8_stats.rx_dropped);
+	st->rx_packets = (u64)atomic64_read(&ipv8_stats.rx_packets);
+	st->rx_bytes = (u64)atomic64_read(&ipv8_stats.rx_bytes);
+	st->tx_packets = (u64)atomic64_read(&ipv8_stats.tx_packets);
+	st->tx_bytes = (u64)atomic64_read(&ipv8_stats.tx_bytes);
+	st->rx_dropped = (u64)atomic64_read(&ipv8_stats.rx_dropped);
 	st->tx_errors = st->rx_dropped;
 }
 

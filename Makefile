@@ -1,5 +1,5 @@
 CC ?= gcc
-CFLAGS ?= -std=c11 -Wall -Wextra -Werror -Iinclude -Itools
+CFLAGS ?= -std=c11 -Wall -Wextra -Werror -Wshadow -Wstrict-prototypes -Iinclude -Itools
 BUILD := build
 TEST_BIN := $(BUILD)/test_ipv8_core
 CTL_BIN := $(BUILD)/ipv8ctl
@@ -31,7 +31,7 @@ vm-test: all module
 	bash tests/run_vm_test.sh
 
 module:
-	$(MAKE) -C $(KDIR) M=$(CURDIR)/kernel modules
+	$(MAKE) -C $(KDIR) M=$(CURDIR)/kernel W=1 modules
 
 module-clean:
 	$(MAKE) -C $(KDIR) M=$(CURDIR)/kernel clean

@@ -54,7 +54,7 @@ mount -t sysfs sysfs /sys
 exec </dev/console >/dev/console 2>&1
 
 ip link set lo up
-ip addr add 127.0.0.1/8 dev lo
+ip addr replace 127.0.0.1/8 dev lo
 
 echo "=== Loading ipv8.ko ==="
 insmod /ipv8.ko || { echo "=== VM_TEST_FAIL: insmod ==="; poweroff -f; }
