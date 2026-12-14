@@ -1,0 +1,151 @@
+/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
+/*
+ * IPv8 - 64-bit addressing for Linux (draft-thain-ipv8-03)
+ *
+ * An IPv8 address is a 64-bit value split into a 32-bit Route Number (RN)
+ * which is always matched exactly, and a 32-bit Local Address (LA) which is
+ * an IPv4 address and may be matched with a prefix length.
+ */
+#ifndef _UAPI_LINUX_IPV8_H
+#define _UAPI_LINUX_IPV8_H
+
+#include <linux/types.h>
+#include <stddef.h>
+
+/*
+ * Self-contained byte-order helpers so this header works both in-kernel and
+ * in userspace without pulling in linux/byteorder.h.
+ */
+#ifndef __ipv8_swab32
+#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && \
+    __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+#define __ipv8_swap32(x)	(__u32)(x)
+#else
+#define __ipv8_swap32(x)	__builtin_bswap32((x))
+#endif
+#define ipv8_be32_to_cpu(x)	__ipv8_swap32(x)
+#define ipv8_cpu_to_be32(x)	__ipv8_swap32(x)
+#endif
+
+/* Protocol constants */
+#define ETH_P_IPV8		0x8080
+#define IPV8_VERSION		8
+#define IPV8_MIN_IHL		7
+#define IPV8_MIN_HDR_LEN	28
+#define AF_INET8		46
+#define IPV8_ADDR_LEN		8
+
+/* Forwarding modes */
+#define IPV8_FWD_NATIVE		0
+#define IPV8_FWD_VRF		1
+
+/* Generic Netlink family name and version */
+#define IPV8_GENL_NAME		"ipv8"
+#define IPV8_GENL_VERSION	1
+
+/* Generic Netlink commands */
+enum {
+	IPV8_CMD_UNSPEC,
+	IPV8_CMD_NEIGH_ADD,
+	IPV8_CMD_NEIGH_DEL,
+	IPV8_CMD_NEIGH_GET,
+	IPV8_CMD_ROUTE_ADD,
+	IPV8_CMD_ROUTE_DEL,
+	IPV8_CMD_ROUTE_GET,
+	IPV8_CMD_ADDR_ADD,
+	IPV8_CMD_ADDR_DEL,
+	IPV8_CMD_STAT_GET,
+	__IPV8_CMD_MAX
+};
+
+#define IPV8_CMD_MAX		(__IPV8_CMD_MAX - 1)
+
+/* Generic Netlink attributes */
+enum {
+	IPV8_ATTR_UNSPEC,
+	IPV8_ATTR_SRC,		/* struct ipv8_addr */
+	IPV8_ATTR_DST,		/* struct ipv8_addr */
+	IPV8_ATTR_PREFIX,	/* be32, prefix length on LA */
+	IPV8_ATTR_RN,		/* be32 route number */
+	IPV8_ATTR_LA,		/* be32 local address */
+	IPV8_ATTR_TTL,		/* u8 */
+	IPV8_ATTR_TOS,		/* u8 */
+	IPV8_ATTR_PROTOCOL,	/* u8 */
+	IPV8_ATTR_FWD_MODE,	/* be32, IPV8_FWD_* */
+	IPV8_ATTR_IFINDEX,	/* be32 */
+	IPV8_ATTR_FLAGS,	/* be32 */
+	__IPV8_ATTR_MAX
+};
+
+#define IPV8_ATTR_MAX		(__IPV8_ATTR_MAX - 1)
+
+/*
+ * IPv8 address: RN (exact match) + LA (IPv4, prefix-matchable).
+ * Both fields are big-endian on the wire.
+ */
+struct ipv8_addr {
+	__be32	rn;
+	__be32	la;
+};
+
+/*
+ * IPv8 packet header. 28 bytes with no options; ihl is expressed in
+ * 32-bit words and must be at least IPV8_MIN_IHL (7).
+ */
+struct ipv8hdr {
+	__u8		version_ihl;	/* version (4 bits) | ihl (4 bits) */
+	__u8		tos;
+	__be16		tot_len;
+	__be16		id;
+	__be16		frag_off;
+	__u8		ttl;
+	__u8		protocol;
+	__be16		check;
+	__be32		saddr_rn;
+	__be32		saddr_la;
+	__be32		daddr_rn;
+	__be32		daddr_la;
+};
+
+_Static_assert(sizeof(struct ipv8hdr) == IPV8_MIN_HDR_LEN,
+	       "struct ipv8hdr must be 28 bytes");
+_Static_assert(offsetof(struct ipv8hdr, version_ihl) == 0, "version_ihl offset");
+_Static_assert(offsetof(struct ipv8hdr, tos) == 1, "tos offset");
+_Static_assert(offsetof(struct ipv8hdr, tot_len) == 2, "tot_len offset");
+_Static_assert(offsetof(struct ipv8hdr, id) == 4, "id offset");
+_Static_assert(offsetof(struct ipv8hdr, frag_off) == 6, "frag_off offset");
+_Static_assert(offsetof(struct ipv8hdr, ttl) == 8, "ttl offset");
+_Static_assert(offsetof(struct ipv8hdr, protocol) == 9, "protocol offset");
+_Static_assert(offsetof(struct ipv8hdr, check) == 10, "check offset");
+_Static_assert(offsetof(struct ipv8hdr, saddr_rn) == 12, "saddr_rn offset");
+_Static_assert(offsetof(struct ipv8hdr, saddr_la) == 16, "saddr_la offset");
+_Static_assert(offsetof(struct ipv8hdr, daddr_rn) == 20, "daddr_rn offset");
+_Static_assert(offsetof(struct ipv8hdr, daddr_la) == 24, "daddr_la offset");
+
+/* Field accessors */
+#define ipv8_ver(h)		((h)->version_ihl >> 4)
+#define ipv8_hdrlen(h)		((h)->version_ihl & 0x0f)
+#define ipv8_hdr_len(h)		(ipv8_hdrlen(h) * 4)
+
+/* Reserved RN leading octets (draft-thain-ipv8-03 section 5.4 / 11) */
+#define IPV8_RN_PRIVATE_INTERNAL	127u	/* 127.r.r.r */
+#define IPV8_RN_RINE_PEERING		100u	/* 100.r.r.r */
+#define IPV8_RN_INTERIOR_LINK		222u	/* 222.r.r.r */
+
+/* True when the RN leading octet is one of the reserved values. */
+static inline int ipv8_rn_reserved(__be32 rn)
+{
+	__u8 oct = (__u8)(ipv8_be32_to_cpu(rn) >> 24);
+
+	return oct == IPV8_RN_PRIVATE_INTERNAL ||
+	       oct == IPV8_RN_RINE_PEERING ||
+	       oct == IPV8_RN_INTERIOR_LINK;
+}
+
+/* True when the RN leading octet is zero (decimal rendering form). */
+static inline int ipv8_rn_is_decimal(__be32 rn)
+{
+	return (ipv8_be32_to_cpu(rn) >> 24) == 0;
+}
+
+#endif /* _UAPI_LINUX_IPV8_H */
