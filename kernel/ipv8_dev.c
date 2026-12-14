@@ -3,6 +3,7 @@
 #include <linux/kernel.h>
 #include <linux/slab.h>
 #include <linux/etherdevice.h>
+#include <linux/if_arp.h>
 #include <linux/rcupdate.h>
 #include <linux/netdevice.h>
 #include "ipv8_internal.h"
@@ -87,8 +88,9 @@ static const struct net_device_ops ipv8_netdev_ops = {
 
 static void ipv8_setup(struct net_device *dev)
 {
+	ether_setup(dev);
 	eth_hw_addr_random(dev);
-	dev->type = ARPHRD_TUNNEL;
+	dev->type = ARPHRD_NONE;
 	dev->hard_header_len = 0;
 	dev->addr_len = 0;
 	dev->header_ops = NULL;
@@ -96,7 +98,6 @@ static void ipv8_setup(struct net_device *dev)
 	dev->flags = IFF_NOARP;
 	dev->priv_flags |= IFF_LIVE_ADDR_CHANGE;
 	netif_keep_dst(dev);
-	ether_setup(dev);
 	dev->netdev_ops = &ipv8_netdev_ops;
 }
 
