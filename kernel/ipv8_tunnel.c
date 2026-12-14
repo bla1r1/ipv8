@@ -61,6 +61,7 @@ int ipv8_tunnel_xmit(struct sk_buff *skb, __be32 dst_v4)
 	}
 
 	skb_reset_inner_headers(skb);
+	skb->dev = ipv8_dev_get();
 	atomic64_inc(&ipv8_stats.tx_tun_packets);
 	iptunnel_xmit(NULL, rt, skb, fl4.saddr, dst_v4, IPPROTO_IPV8,
 		      0, 64, 0, false, 0);

@@ -113,6 +113,7 @@ static void ipv8_setup(struct net_device *dev)
 	dev->mtu = 1500;
 	dev->flags = IFF_NOARP;
 	dev->priv_flags |= IFF_LIVE_ADDR_CHANGE;
+	dev->pcpu_stat_type = NETDEV_PCPU_STAT_TSTATS;
 	netif_keep_dst(dev);
 	dev->netdev_ops = &ipv8_netdev_ops;
 }
