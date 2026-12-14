@@ -123,6 +123,29 @@ unsigned int ipv8_fib_count(void)
 	return n;
 }
 
+int ipv8_fib_get_at(unsigned int index, struct ipv8_route *out)
+{
+	struct ipv8_route *rt;
+	unsigned int i = 0;
+	int err = -ENOENT;
+
+	if (!out)
+		return -EINVAL;
+
+	rcu_read_lock();
+	list_for_each_entry_rcu(rt, &ipv8_fib, list) {
+		if (i == index) {
+			*out = *rt;
+			err = 0;
+			break;
+		}
+		i++;
+	}
+	rcu_read_unlock();
+
+	return err;
+}
+
 void ipv8_fib_flush(void)
 {
 	struct ipv8_route *rt, *tmp;

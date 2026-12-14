@@ -65,6 +65,7 @@ enum {
 	IPV8_CMD_ADDR_ADD,
 	IPV8_CMD_ADDR_DEL,
 	IPV8_CMD_STAT_GET,
+	IPV8_CMD_ROUTE_LIST,	/* dumpit: dump the whole FIB */
 	__IPV8_CMD_MAX
 };
 

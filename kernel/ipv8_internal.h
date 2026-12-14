@@ -67,6 +67,7 @@ int ipv8_fib_add(__be32 rn, __be32 la, u8 prefix_len, u8 fwd_mode,
 		 int oif, __be32 gw_la, __be32 tunnel_v4_dst);
 int ipv8_fib_del(__be32 rn, __be32 la, u8 prefix_len);
 struct ipv8_route *ipv8_fib_lookup(__be32 rn, __be32 la);
+int ipv8_fib_get_at(unsigned int index, struct ipv8_route *out);
 void ipv8_fib_flush(void);
 unsigned int ipv8_fib_count(void);
 

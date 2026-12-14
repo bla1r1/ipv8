@@ -126,6 +126,39 @@ static int ipv8_stat_get(struct sk_buff *skb, struct genl_info *info)
 	return genlmsg_unicast(genl_info_net(info), msg, info->snd_portid);
 }
 
+static int ipv8_nl_route_list(struct sk_buff *skb, struct netlink_callback *cb)
+{
+	struct ipv8_route rt = { };
+	unsigned int idx = cb->args[0];
+	void *hdr;
+
+	while (!ipv8_fib_get_at(idx, &rt)) {
+		hdr = genlmsg_put(skb, NETLINK_CB(cb->skb).portid,
+				  cb->nlh->nlmsg_seq, &ipv8_genl_family,
+				  NLM_F_MULTI, IPV8_CMD_ROUTE_LIST);
+		if (!hdr)
+			break;
+
+		if (nla_put_be32(skb, IPV8_ATTR_RN, rt.rn) ||
+		    nla_put_be32(skb, IPV8_ATTR_LA, rt.la) ||
+		    nla_put_u32(skb, IPV8_ATTR_PREFIX, rt.prefix_len) ||
+		    nla_put_u32(skb, IPV8_ATTR_FWD_MODE, rt.fwd_mode) ||
+		    nla_put_u32(skb, IPV8_ATTR_IFINDEX, (u32)rt.oif) ||
+		    (rt.tunnel_v4_dst &&
+		     nla_put_be32(skb, IPV8_ATTR_TUNNEL_V4, rt.tunnel_v4_dst))) {
+			genlmsg_cancel(skb, hdr);
+			break;
+		}
+
+		genlmsg_end(skb, hdr);
+		idx++;
+	}
+
+	cb->args[0] = idx;
+
+	return skb->len;
+}
+
 static const struct genl_ops ipv8_ops[] = {
 	{
 		.cmd = IPV8_CMD_ROUTE_ADD,
@@ -138,6 +171,9 @@ static const struct genl_ops ipv8_ops[] = {
 	}, {
 		.cmd = IPV8_CMD_STAT_GET,
 		.doit = ipv8_stat_get,
+	}, {
+		.cmd = IPV8_CMD_ROUTE_LIST,
+		.dumpit = ipv8_nl_route_list,
 	},
 };
 
