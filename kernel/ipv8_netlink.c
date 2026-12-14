@@ -1,0 +1,158 @@
+// SPDX-License-Identifier: GPL-2.0
+/* Generic Netlink interface for IPv8 route management and statistics. */
+#include <linux/kernel.h>
+#include <linux/genetlink.h>
+#include <linux/netlink.h>
+#include <linux/uaccess.h>
+#include <net/genetlink.h>
+#include <uapi/linux/ipv8.h>
+#include "ipv8_internal.h"
+
+static const struct nla_policy ipv8_policy[IPV8_ATTR_MAX + 1] = {
+	[IPV8_ATTR_RN]		= { .type = NLA_U32 },
+	[IPV8_ATTR_LA]		= { .type = NLA_U32 },
+	[IPV8_ATTR_PREFIX]	= { .type = NLA_U32 },
+	[IPV8_ATTR_FWD_MODE]	= { .type = NLA_U32 },
+	[IPV8_ATTR_IFINDEX]	= { .type = NLA_U32 },
+	[IPV8_ATTR_FLAGS]	= { .type = NLA_U32 },
+	[IPV8_ATTR_TTL]		= { .type = NLA_U8 },
+	[IPV8_ATTR_TOS]		= { .type = NLA_U8 },
+	[IPV8_ATTR_PROTOCOL]	= { .type = NLA_U8 },
+	[IPV8_ATTR_SRC]		= { .type = NLA_BINARY,
+				    .len = sizeof(struct ipv8_addr) },
+	[IPV8_ATTR_DST]		= { .type = NLA_BINARY,
+				    .len = sizeof(struct ipv8_addr) },
+};
+
+static int ipv8_route_add(struct sk_buff *skb, struct genl_info *info)
+{
+	struct ipv8_addr src = { }, dst = { };
+	__be32 rn = 0, la = 0, gw_la = 0;
+	u32 prefix = 0, mode = IPV8_FWD_NATIVE, oif = 0;
+	int err;
+
+	if (info->attrs[IPV8_ATTR_SRC])
+		memcpy(&src, nla_data(info->attrs[IPV8_ATTR_SRC]), sizeof(src));
+	if (info->attrs[IPV8_ATTR_DST])
+		memcpy(&dst, nla_data(info->attrs[IPV8_ATTR_DST]), sizeof(dst));
+	if (info->attrs[IPV8_ATTR_RN])
+		rn = nla_get_be32(info->attrs[IPV8_ATTR_RN]);
+	if (info->attrs[IPV8_ATTR_LA])
+		la = nla_get_be32(info->attrs[IPV8_ATTR_LA]);
+	if (info->attrs[IPV8_ATTR_PREFIX]) {
+		prefix = nla_get_u32(info->attrs[IPV8_ATTR_PREFIX]);
+		if (prefix > IPV8_MAX_PREFIX_LEN)
+			return -EINVAL;
+	}
+	if (info->attrs[IPV8_ATTR_FWD_MODE])
+		mode = nla_get_u32(info->attrs[IPV8_ATTR_FWD_MODE]);
+	if (info->attrs[IPV8_ATTR_IFINDEX])
+		oif = nla_get_u32(info->attrs[IPV8_ATTR_IFINDEX]);
+
+	if (!rn)
+		rn = dst.rn;
+	if (!la)
+		la = dst.la;
+	if (!gw_la)
+		gw_la = src.la;
+
+	err = ipv8_fib_add(rn, la, (u8)prefix, (u8)mode, (int)oif, gw_la);
+	return err ? err : 0;
+}
+
+static int ipv8_route_del(struct sk_buff *skb, struct genl_info *info)
+{
+	__be32 rn = 0, la = 0;
+	u32 prefix = 0;
+
+	if (info->attrs[IPV8_ATTR_RN])
+		rn = nla_get_be32(info->attrs[IPV8_ATTR_RN]);
+	if (info->attrs[IPV8_ATTR_LA])
+		la = nla_get_be32(info->attrs[IPV8_ATTR_LA]);
+	if (info->attrs[IPV8_ATTR_PREFIX]) {
+		prefix = nla_get_u32(info->attrs[IPV8_ATTR_PREFIX]);
+		if (prefix > IPV8_MAX_PREFIX_LEN)
+			return -EINVAL;
+	}
+
+	return ipv8_fib_del(rn, la, (u8)prefix);
+}
+
+static int ipv8_stat_get(struct sk_buff *skb, struct genl_info *info)
+{
+	static const struct {
+		u32 attr;
+		atomic64_t *cnt;
+	} stats[] = {
+		{ IPV8_STAT_RX_PKTS,		&ipv8_stats.rx_packets },
+		{ IPV8_STAT_RX_BYTES,		&ipv8_stats.rx_bytes },
+		{ IPV8_STAT_RX_DROPPED,		&ipv8_stats.rx_dropped },
+		{ IPV8_STAT_RX_V4_COMPAT,	&ipv8_stats.rx_v4_compat },
+		{ IPV8_STAT_TX_PKTS,		&ipv8_stats.tx_packets },
+		{ IPV8_STAT_TX_BYTES,		&ipv8_stats.tx_bytes },
+		{ IPV8_STAT_FWD_PKTS,		&ipv8_stats.fwd_packets },
+	};
+	struct sk_buff *msg;
+	void *hdr;
+	size_t i;
+
+	msg = genlmsg_new(NLMSG_DEFAULT_SIZE, GFP_KERNEL);
+	if (!msg)
+		return -ENOMEM;
+
+	hdr = genlmsg_put(msg, info->snd_portid, info->snd_seq,
+			  &ipv8_genl_family, 0, IPV8_CMD_STAT_GET);
+	if (!hdr) {
+		nlmsg_free(msg);
+		return -EMSGSIZE;
+	}
+
+	for (i = 0; i < ARRAY_SIZE(stats); i++) {
+		if (nla_put_u64_64bit(msg, stats[i].attr,
+				      atomic64_read(stats[i].cnt), 0)) {
+			genlmsg_cancel(msg, hdr);
+			nlmsg_free(msg);
+			return -EMSGSIZE;
+		}
+	}
+
+	genlmsg_end(msg, hdr);
+	return genlmsg_unicast(genl_info_net(info), msg, info->snd_portid);
+}
+
+static const struct genl_ops ipv8_ops[] = {
+	{
+		.cmd = IPV8_CMD_ROUTE_ADD,
+		.flags = GENL_ADMIN_PERM,
+		.doit = ipv8_route_add,
+	}, {
+		.cmd = IPV8_CMD_ROUTE_DEL,
+		.flags = GENL_ADMIN_PERM,
+		.doit = ipv8_route_del,
+	}, {
+		.cmd = IPV8_CMD_STAT_GET,
+		.doit = ipv8_stat_get,
+	},
+};
+
+struct genl_family ipv8_genl_family = {
+	.name		= IPV8_GENL_NAME,
+	.version	= IPV8_GENL_VERSION,
+	.hdrsize	= 0,
+	.maxattr	= IPV8_ATTR_MAX,
+	.netnsok	= true,
+	.module		= THIS_MODULE,
+	.policy		= ipv8_policy,
+	.n_ops		= ARRAY_SIZE(ipv8_ops),
+	.ops		= ipv8_ops,
+};
+
+int ipv8_genl_init(void)
+{
+	return genl_register_family(&ipv8_genl_family);
+}
+
+void ipv8_genl_exit(void)
+{
+	genl_unregister_family(&ipv8_genl_family);
+}

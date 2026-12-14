@@ -1,0 +1,135 @@
+// SPDX-License-Identifier: GPL-2.0
+/* Virtual IPv8 network device (ipv80). */
+#include <linux/kernel.h>
+#include <linux/slab.h>
+#include <linux/etherdevice.h>
+#include <linux/rcupdate.h>
+#include <linux/netdevice.h>
+#include "ipv8_internal.h"
+
+static struct net_device *ipv8_dev;
+
+static netdev_tx_t ipv8_xmit(struct sk_buff *skb, struct net_device *dev)
+{
+	struct ipv8hdr *iph;
+	struct ipv8_route *rt;
+	unsigned int hlen;
+
+	if (skb_headroom(skb) < 0 || skb->len < IPV8_MIN_HDR_LEN)
+		goto drop;
+
+	iph = skb_header_pointer(skb, 0, sizeof(*iph), NULL);
+	if (!iph)
+		goto drop;
+
+	if (ipv8_ver(iph) != IPV8_VERSION)
+		goto drop;
+
+	hlen = ipv8_hdr_len(iph);
+	if (ipv8_hdrlen(iph) < IPV8_MIN_IHL || hlen > skb->len)
+		goto drop;
+	if (ntohs(iph->tot_len) < hlen)
+		goto drop;
+	if (!ipv8_hdr_csum_ok(skb, hlen))
+		goto drop;
+
+	rt = ipv8_fib_lookup(iph->daddr_rn, iph->daddr_la);
+	if (!rt)
+		goto drop;
+
+	atomic64_inc(&ipv8_stats.tx_packets);
+	atomic64_add(skb->len, &ipv8_stats.tx_bytes);
+
+	if (rt->fwd_mode == IPV8_FWD_VRF)
+		goto drop;	/* VRF forwarding is a later milestone */
+
+	if (rt->oif > 0) {
+		struct net_device *out;
+
+		rcu_read_lock();
+		out = dev_get_by_index_rcu(dev_net(dev), rt->oif);
+		if (out && out != dev) {
+			skb->dev = out;
+			dev_queue_xmit(skb);
+			rcu_read_unlock();
+			return NETDEV_TX_OK;
+		}
+		rcu_read_unlock();
+	}
+
+	atomic64_inc(&ipv8_stats.fwd_packets);
+	kfree_skb(skb);
+	return NETDEV_TX_OK;
+
+drop:
+	dev->stats.tx_dropped++;
+	atomic64_inc(&ipv8_stats.rx_dropped);
+	kfree_skb(skb);
+	return NETDEV_TX_OK;
+}
+
+static void ipv8_get_stats64(struct net_device *dev,
+			     struct rtnl_link_stats64 *st)
+{
+	st->rx_packets = (u32)atomic64_read(&ipv8_stats.rx_packets);
+	st->rx_bytes = (u32)atomic64_read(&ipv8_stats.rx_bytes);
+	st->tx_packets = (u32)atomic64_read(&ipv8_stats.tx_packets);
+	st->tx_bytes = (u32)atomic64_read(&ipv8_stats.tx_bytes);
+	st->rx_dropped = (u32)atomic64_read(&ipv8_stats.rx_dropped);
+	st->tx_errors = st->rx_dropped;
+}
+
+static const struct net_device_ops ipv8_netdev_ops = {
+	.ndo_start_xmit		= ipv8_xmit,
+	.ndo_get_stats64	= ipv8_get_stats64,
+	.ndo_init		= NULL,
+};
+
+static void ipv8_setup(struct net_device *dev)
+{
+	eth_hw_addr_random(dev);
+	dev->type = ARPHRD_TUNNEL;
+	dev->hard_header_len = 0;
+	dev->addr_len = 0;
+	dev->header_ops = NULL;
+	dev->mtu = 1500;
+	dev->flags = IFF_NOARP;
+	dev->priv_flags |= IFF_LIVE_ADDR_CHANGE;
+	netif_keep_dst(dev);
+	ether_setup(dev);
+	dev->netdev_ops = &ipv8_netdev_ops;
+}
+
+struct net_device *ipv8_dev_get(void)
+{
+	return ipv8_dev;
+}
+
+int ipv8_dev_init(void)
+{
+	struct net_device *dev;
+
+	dev = alloc_netdev(0, IPV8_DEV_NAME, NET_NAME_UNKNOWN, ipv8_setup);
+	if (!dev)
+		return -ENOMEM;
+
+	dev->max_mtu = 65535;
+	dev->min_mtu = 68;
+
+	if (register_netdev(dev)) {
+		free_netdev(dev);
+		return -ENODEV;
+	}
+
+	ipv8_dev = dev;
+	return 0;
+}
+
+void ipv8_dev_exit(void)
+{
+	if (ipv8_dev) {
+		unregister_netdev(ipv8_dev);
+		free_netdev(ipv8_dev);
+		ipv8_dev = NULL;
+	}
+}

@@ -1,0 +1,80 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+/* Internal interfaces shared by the IPv8 kernel module. */
+#ifndef _IPV8_INTERNAL_H
+#define _IPV8_INTERNAL_H
+
+#include <linux/types.h>
+#include <linux/list.h>
+#include <linux/rcupdate.h>
+#include <linux/spinlock.h>
+#include <linux/atomic.h>
+#include <linux/netdevice.h>
+#include <linux/genetlink.h>
+#include <uapi/linux/ipv8.h>
+
+#define IPV8_MAX_PREFIX_LEN	32
+#define IPV8_DEV_NAME		"ipv80"
+#define IPV8_DEV_NAME_LEN	IFNAMSIZ
+
+/*
+ * Statistics reply attributes.  Numbered above the uapi IPV8_ATTR_* range so
+ * they never collide with the published attribute IDs.
+ */
+enum {
+	IPV8_STAT_RX_PKTS	= 32,
+	IPV8_STAT_RX_BYTES,
+	IPV8_STAT_RX_DROPPED,
+	IPV8_STAT_RX_V4_COMPAT,
+	IPV8_STAT_TX_PKTS,
+	IPV8_STAT_TX_BYTES,
+	IPV8_STAT_FWD_PKTS,
+};
+
+/* Forwarding decision for a matched route. */
+#define IPV8_ROUTE_FLAG_LOCAL	0x1u
+
+struct ipv8_route {
+	struct list_head list;		/* RCU-protected FIB chain */
+	struct rcu_head rcu;
+	__be32 rn;			/* exact-match route number */
+	__be32 la;			/* local address (IPv4 form) */
+	u8 prefix_len;			/* 0..32 bits of LA matched */
+	u8 fwd_mode;			/* IPV8_FWD_NATIVE | IPV8_FWD_VRF */
+	int oif;			/* output ifindex, 0 = any */
+	__be32 gw_la;			/* next-hop local address */
+};
+
+struct ipv8_stats {
+	atomic64_t rx_packets;
+	atomic64_t rx_bytes;
+	atomic64_t rx_dropped;
+	atomic64_t rx_v4_compat;
+	atomic64_t tx_packets;
+	atomic64_t tx_bytes;
+	atomic64_t fwd_packets;
+};
+
+extern struct ipv8_stats ipv8_stats;
+extern struct genl_family ipv8_genl_family;
+
+/* kernel/ipv8_fib.c */
+int ipv8_fib_add(__be32 rn, __be32 la, u8 prefix_len, u8 fwd_mode,
+		 int oif, __be32 gw_la);
+int ipv8_fib_del(__be32 rn, __be32 la, u8 prefix_len);
+struct ipv8_route *ipv8_fib_lookup(__be32 rn, __be32 la);
+void ipv8_fib_flush(void);
+unsigned int ipv8_fib_count(void);
+
+/* kernel/ipv8_dev.c */
+int ipv8_dev_init(void);
+void ipv8_dev_exit(void);
+struct net_device *ipv8_dev_get(void);
+
+/* kernel/ipv8_netlink.c */
+int ipv8_genl_init(void);
+void ipv8_genl_exit(void);
+
+/* kernel/ipv8_main.c */
+int ipv8_hdr_csum_ok(const struct sk_buff *skb, unsigned int hlen);
+
+#endif /* _IPV8_INTERNAL_H */

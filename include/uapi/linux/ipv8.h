@@ -10,7 +10,12 @@
 #define _UAPI_LINUX_IPV8_H
 
 #include <linux/types.h>
+
+#ifndef __KERNEL__
 #include <stddef.h>
+#else
+#include <linux/stddef.h>
+#endif
 
 /*
  * Self-contained byte-order helpers so this header works both in-kernel and
@@ -107,6 +112,7 @@ struct ipv8hdr {
 	__be32		daddr_la;
 };
 
+#ifndef __KERNEL__
 _Static_assert(sizeof(struct ipv8hdr) == IPV8_MIN_HDR_LEN,
 	       "struct ipv8hdr must be 28 bytes");
 _Static_assert(offsetof(struct ipv8hdr, version_ihl) == 0, "version_ihl offset");
@@ -121,6 +127,12 @@ _Static_assert(offsetof(struct ipv8hdr, saddr_rn) == 12, "saddr_rn offset");
 _Static_assert(offsetof(struct ipv8hdr, saddr_la) == 16, "saddr_la offset");
 _Static_assert(offsetof(struct ipv8hdr, daddr_rn) == 20, "daddr_rn offset");
 _Static_assert(offsetof(struct ipv8hdr, daddr_la) == 24, "daddr_la offset");
+#else
+/*
+ * In-kernel layout checks live in kernel/ipv8_main.c (BUILD_BUG_ON) so this
+ * header stays free of kernel-only macros when included from userspace.
+ */
+#endif
 
 /* Field accessors */
 #define ipv8_ver(h)		((h)->version_ihl >> 4)

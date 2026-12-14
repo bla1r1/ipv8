@@ -2,8 +2,9 @@ CC ?= gcc
 CFLAGS ?= -std=c11 -Wall -Wextra -Werror -Iinclude -Itools
 BUILD := build
 BIN := $(BUILD)/test_ipv8_core
+KDIR ?= /lib/modules/$(shell uname -r)/build
 
-.PHONY: all test clean
+.PHONY: all test module module-clean clean
 
 all: $(BIN)
 
@@ -13,6 +14,12 @@ $(BIN): tests/test_ipv8_core.c tools/ipv8_core.c tools/ipv8_core.h include/uapi/
 
 test: $(BIN)
 	./$(BIN)
+
+module:
+	$(MAKE) -C $(KDIR) M=$(CURDIR)/kernel modules
+
+module-clean:
+	$(MAKE) -C $(KDIR) M=$(CURDIR)/kernel clean
 
 clean:
 	rm -rf $(BUILD)
