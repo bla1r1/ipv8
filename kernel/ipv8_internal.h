@@ -74,7 +74,7 @@ unsigned int ipv8_fib_count(void);
 /* kernel/ipv8_dev.c */
 int ipv8_dev_init(void);
 void ipv8_dev_exit(void);
-struct net_device *ipv8_dev_get(void);
+struct net_device *ipv8_dev_get(struct net *net);
 
 /* kernel/ipv8_netlink.c */
 int ipv8_genl_init(void);
@@ -90,6 +90,6 @@ __sum16 ipv8_hdr_calc_csum(struct ipv8hdr *iph, unsigned int hlen);
 /* kernel/ipv8_tunnel.c */
 int ipv8_tunnel_init(void);
 void ipv8_tunnel_exit(void);
-int ipv8_tunnel_xmit(struct sk_buff *skb, __be32 dst_v4);
+int ipv8_tunnel_xmit(struct net *net, struct sk_buff *skb, __be32 dst_v4);
 
 #endif /* _IPV8_INTERNAL_H */

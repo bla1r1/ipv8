@@ -37,7 +37,7 @@ static struct net_protocol ipv8_ip4_protocol = {
  * iptunnel_xmit() helper (which scrubs skb/IPCB, sets dst, and calls ip_local_out).
  * Always consumes @skb.
  */
-int ipv8_tunnel_xmit(struct sk_buff *skb, __be32 dst_v4)
+int ipv8_tunnel_xmit(struct net *net, struct sk_buff *skb, __be32 dst_v4)
 {
 	struct flowi4 fl4 = { };
 	struct rtable *rt;
@@ -46,7 +46,7 @@ int ipv8_tunnel_xmit(struct sk_buff *skb, __be32 dst_v4)
 	fl4.daddr = dst_v4;
 	fl4.flowi4_proto = IPPROTO_IPV8;
 
-	rt = ip_route_output_key(&init_net, &fl4);
+	rt = ip_route_output_key(net, &fl4);
 	if (IS_ERR(rt)) {
 		err = PTR_ERR(rt);
 		kfree_skb(skb);
@@ -61,7 +61,7 @@ int ipv8_tunnel_xmit(struct sk_buff *skb, __be32 dst_v4)
 	}
 
 	skb_reset_inner_headers(skb);
-	skb->dev = ipv8_dev_get();
+	skb->dev = ipv8_dev_get(net);
 	atomic64_inc(&ipv8_stats.tx_tun_packets);
 	iptunnel_xmit(NULL, rt, skb, fl4.saddr, dst_v4, IPPROTO_IPV8,
 		      0, 64, 0, false, 0);

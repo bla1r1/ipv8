@@ -6,9 +6,15 @@
 #include <linux/if_arp.h>
 #include <linux/rcupdate.h>
 #include <linux/netdevice.h>
+#include <net/net_namespace.h>
+#include <net/netns/generic.h>
 #include "ipv8_internal.h"
 
-static struct net_device *ipv8_dev;
+struct ipv8_net {
+	struct net_device *dev;
+};
+
+static unsigned int ipv8_net_id;
 
 static netdev_tx_t ipv8_xmit(struct sk_buff *skb, struct net_device *dev)
 {
@@ -57,7 +63,7 @@ static netdev_tx_t ipv8_xmit(struct sk_buff *skb, struct net_device *dev)
 	}
 
 	if (tunnel_v4_dst != 0) {
-		ipv8_tunnel_xmit(skb, tunnel_v4_dst);
+		ipv8_tunnel_xmit(dev_net(dev), skb, tunnel_v4_dst);
 		return NETDEV_TX_OK;
 	}
 
@@ -120,19 +126,21 @@ static void ipv8_setup(struct net_device *dev)
 	dev->netdev_ops = &ipv8_netdev_ops;
 }
 
-struct net_device *ipv8_dev_get(void)
+struct net_device *ipv8_dev_get(struct net *net)
 {
-	return ipv8_dev;
+	return ((struct ipv8_net *)net_generic(net, ipv8_net_id))->dev;
 }
 
-int ipv8_dev_init(void)
+static int __net_init ipv8_dev_net_init(struct net *net)
 {
+	struct ipv8_net *in = net_generic(net, ipv8_net_id);
 	struct net_device *dev;
 
 	dev = alloc_netdev(0, IPV8_DEV_NAME, NET_NAME_UNKNOWN, ipv8_setup);
 	if (!dev)
 		return -ENOMEM;
 
+	dev_net_set(dev, net);
 	dev->max_mtu = 65535;
 	dev->min_mtu = 68;
 
@@ -141,15 +149,34 @@ int ipv8_dev_init(void)
 		return -ENODEV;
 	}
 
-	ipv8_dev = dev;
+	in->dev = dev;
 	return 0;
+}
+
+static void __net_exit ipv8_dev_net_exit(struct net *net)
+{
+	struct ipv8_net *in = net_generic(net, ipv8_net_id);
+
+	if (in->dev) {
+		unregister_netdev(in->dev);
+		free_netdev(in->dev);
+		in->dev = NULL;
+	}
+}
+
+static struct pernet_operations ipv8_dev_net_ops = {
+	.init	= ipv8_dev_net_init,
+	.exit	= ipv8_dev_net_exit,
+	.id	= &ipv8_net_id,
+	.size	= sizeof(struct ipv8_net),
+};
+
+int ipv8_dev_init(void)
+{
+	return register_pernet_device(&ipv8_dev_net_ops);
 }
 
 void ipv8_dev_exit(void)
 {
-	if (ipv8_dev) {
-		unregister_netdev(ipv8_dev);
-		free_netdev(ipv8_dev);
-		ipv8_dev = NULL;
-	}
+	unregister_pernet_device(&ipv8_dev_net_ops);
 }

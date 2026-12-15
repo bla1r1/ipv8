@@ -204,7 +204,9 @@ int ipv8_rcv_skb(struct sk_buff *skb)
 	atomic64_inc(&ipv8_stats.fwd_packets);
 
 	if (tunnel_v4_dst) {
-		ipv8_tunnel_xmit(skb, tunnel_v4_dst);
+		struct net *net = skb->dev ? dev_net(skb->dev) : &init_net;
+
+		ipv8_tunnel_xmit(net, skb, tunnel_v4_dst);
 		return NET_RX_SUCCESS;
 	}
 
