@@ -11,6 +11,7 @@
 #include <linux/if_ether.h>
 #include <linux/netdevice.h>
 #include <linux/genetlink.h>
+#include "ipv8_compat.h"
 #include <uapi/linux/ipv8.h>
 
 #define IPV8_MAX_PREFIX_LEN	32

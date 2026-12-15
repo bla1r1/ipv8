@@ -95,7 +95,7 @@ static int ipv8_release(struct socket *sock)
 	return 0;
 }
 
-static int ipv8_bind(struct socket *sock, struct sockaddr_unsized *a, int len)
+static int ipv8_bind(struct socket *sock, ipv8_sockaddr_t *a, int len)
 {
 	DECLARE_SOCKADDR(struct sockaddr_in8 *, sin8, a);
 	struct sock *sk = sock->sk;
@@ -119,7 +119,7 @@ static int ipv8_bind(struct socket *sock, struct sockaddr_unsized *a, int len)
 	return err;
 }
 
-static int ipv8_connect(struct socket *sock, struct sockaddr_unsized *a,
+static int ipv8_connect(struct socket *sock, ipv8_sockaddr_t *a,
 			int len, int flags)
 {
 	DECLARE_SOCKADDR(struct sockaddr_in8 *, sin8, a);

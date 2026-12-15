@@ -91,7 +91,7 @@ static int ipv8_v4_fallback(struct sk_buff *skb, unsigned int hlen)
 		return NET_RX_DROP;
 	}
 
-	netif_rx(skb);
+	ipv8_netif_rx(skb);
 	return NET_RX_SUCCESS;
 }
 
@@ -134,7 +134,7 @@ int ipv8_vrf_forward(struct sk_buff *skb, unsigned int hlen, __be32 daddr_rn,
 	rcu_read_unlock();
 
 	atomic64_inc(&ipv8_stats.fwd_packets);
-	netif_rx(skb);
+	ipv8_netif_rx(skb);
 	dev_put(vrf);
 	return NET_RX_SUCCESS;
 }

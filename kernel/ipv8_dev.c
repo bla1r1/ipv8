@@ -104,10 +104,21 @@ static void ipv8_get_stats64(struct net_device *dev,
 	st->tx_errors = st->rx_dropped;
 }
 
+static int ipv8_ndev_init(struct net_device *dev)
+{
+	return ipv8_dev_init_tstats(dev);
+}
+
+static void ipv8_ndev_uninit(struct net_device *dev)
+{
+	ipv8_dev_free_tstats(dev);
+}
+
 static const struct net_device_ops ipv8_netdev_ops = {
 	.ndo_start_xmit		= ipv8_xmit,
 	.ndo_get_stats64	= ipv8_get_stats64,
-	.ndo_init		= NULL,
+	.ndo_init		= ipv8_ndev_init,
+	.ndo_uninit		= ipv8_ndev_uninit,
 };
 
 static void ipv8_setup(struct net_device *dev)
@@ -121,7 +132,6 @@ static void ipv8_setup(struct net_device *dev)
 	dev->mtu = 1500;
 	dev->flags = IFF_NOARP;
 	dev->priv_flags |= IFF_LIVE_ADDR_CHANGE;
-	dev->pcpu_stat_type = NETDEV_PCPU_STAT_TSTATS;
 	netif_keep_dst(dev);
 	dev->netdev_ops = &ipv8_netdev_ops;
 }
