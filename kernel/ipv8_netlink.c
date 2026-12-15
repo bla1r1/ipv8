@@ -3,6 +3,7 @@
 #include <linux/kernel.h>
 #include <linux/genetlink.h>
 #include <linux/netlink.h>
+#include <linux/if_ether.h>
 #include <linux/uaccess.h>
 #include <net/genetlink.h>
 #include <uapi/linux/ipv8.h>
@@ -23,6 +24,8 @@ static const struct nla_policy ipv8_policy[IPV8_ATTR_MAX + 1] = {
 				    .len = sizeof(struct ipv8_addr) },
 	[IPV8_ATTR_DST]		= { .type = NLA_BINARY,
 				    .len = sizeof(struct ipv8_addr) },
+	[IPV8_ATTR_LLADDR]	= { .type = NLA_BINARY,
+				    .len = ETH_ALEN },
 };
 
 static int ipv8_route_add(struct sk_buff *skb, struct genl_info *info)
@@ -159,6 +162,120 @@ static int ipv8_nl_route_list(struct sk_buff *skb, struct netlink_callback *cb)
 	return skb->len;
 }
 
+/* Neighbor cache commands: (rn, la, oif) -> 6-byte link-layer address. */
+static int ipv8_nl_neigh_add(struct sk_buff *skb, struct genl_info *info)
+{
+	__be32 rn = 0, la = 0;
+	u32 oif = 0, flags = 0;
+	const struct nlattr *ll;
+
+	if (info->attrs[IPV8_ATTR_RN])
+		rn = nla_get_be32(info->attrs[IPV8_ATTR_RN]);
+	if (info->attrs[IPV8_ATTR_LA])
+		la = nla_get_be32(info->attrs[IPV8_ATTR_LA]);
+	if (info->attrs[IPV8_ATTR_IFINDEX])
+		oif = nla_get_u32(info->attrs[IPV8_ATTR_IFINDEX]);
+	if (info->attrs[IPV8_ATTR_FLAGS])
+		flags = nla_get_u32(info->attrs[IPV8_ATTR_FLAGS]);
+
+	ll = info->attrs[IPV8_ATTR_LLADDR];
+	if (!ll || nla_len(ll) != ETH_ALEN)
+		return -EINVAL;
+
+	return ipv8_neigh_add(rn, la, (int)oif, flags, nla_data(ll));
+}
+
+static int ipv8_nl_neigh_del(struct sk_buff *skb, struct genl_info *info)
+{
+	__be32 rn = 0, la = 0;
+	u32 oif = 0;
+
+	if (info->attrs[IPV8_ATTR_RN])
+		rn = nla_get_be32(info->attrs[IPV8_ATTR_RN]);
+	if (info->attrs[IPV8_ATTR_LA])
+		la = nla_get_be32(info->attrs[IPV8_ATTR_LA]);
+	if (info->attrs[IPV8_ATTR_IFINDEX])
+		oif = nla_get_u32(info->attrs[IPV8_ATTR_IFINDEX]);
+
+	return ipv8_neigh_del(rn, la, (int)oif);
+}
+
+static int ipv8_nl_neigh_get(struct sk_buff *skb, struct genl_info *info)
+{
+	struct ipv8_neigh neigh = { };
+	__be32 rn = 0, la = 0;
+	u32 oif = 0;
+	struct sk_buff *msg;
+	void *hdr;
+	int err;
+
+	if (info->attrs[IPV8_ATTR_RN])
+		rn = nla_get_be32(info->attrs[IPV8_ATTR_RN]);
+	if (info->attrs[IPV8_ATTR_LA])
+		la = nla_get_be32(info->attrs[IPV8_ATTR_LA]);
+	if (info->attrs[IPV8_ATTR_IFINDEX])
+		oif = nla_get_u32(info->attrs[IPV8_ATTR_IFINDEX]);
+
+	err = ipv8_neigh_get_one(rn, la, (int)oif, &neigh);
+	if (err)
+		return err;
+
+	msg = genlmsg_new(NLMSG_DEFAULT_SIZE, GFP_KERNEL);
+	if (!msg)
+		return -ENOMEM;
+
+	hdr = genlmsg_put(msg, info->snd_portid, info->snd_seq,
+			  &ipv8_genl_family, 0, IPV8_CMD_NEIGH_GET);
+	if (!hdr) {
+		nlmsg_free(msg);
+		return -EMSGSIZE;
+	}
+
+	if (nla_put_be32(msg, IPV8_ATTR_RN, neigh.rn) ||
+	    nla_put_be32(msg, IPV8_ATTR_LA, neigh.la) ||
+	    nla_put_u32(msg, IPV8_ATTR_IFINDEX, (u32)neigh.oif) ||
+	    nla_put_u32(msg, IPV8_ATTR_FLAGS, neigh.flags) ||
+	    nla_put(msg, IPV8_ATTR_LLADDR, ETH_ALEN, neigh.lladdr)) {
+		genlmsg_cancel(msg, hdr);
+		nlmsg_free(msg);
+		return -EMSGSIZE;
+	}
+
+	genlmsg_end(msg, hdr);
+	return genlmsg_unicast(genl_info_net(info), msg, info->snd_portid);
+}
+
+static int ipv8_nl_neigh_list(struct sk_buff *skb, struct netlink_callback *cb)
+{
+	struct ipv8_neigh neigh = { };
+	unsigned int idx = cb->args[0];
+	void *hdr;
+
+	while (!ipv8_neigh_get_at(idx, &neigh)) {
+		hdr = genlmsg_put(skb, NETLINK_CB(cb->skb).portid,
+				  cb->nlh->nlmsg_seq, &ipv8_genl_family,
+				  NLM_F_MULTI, IPV8_CMD_NEIGH_LIST);
+		if (!hdr)
+			break;
+
+		if (nla_put_be32(skb, IPV8_ATTR_RN, neigh.rn) ||
+		    nla_put_be32(skb, IPV8_ATTR_LA, neigh.la) ||
+		    nla_put_u32(skb, IPV8_ATTR_IFINDEX, (u32)neigh.oif) ||
+		    nla_put_u32(skb, IPV8_ATTR_FLAGS, neigh.flags) ||
+		    nla_put(skb, IPV8_ATTR_LLADDR, ETH_ALEN, neigh.lladdr)) {
+			genlmsg_cancel(skb, hdr);
+			break;
+		}
+
+		genlmsg_end(skb, hdr);
+		idx++;
+	}
+
+	cb->args[0] = idx;
+
+	return skb->len;
+}
+
 static const struct genl_ops ipv8_ops[] = {
 	{
 		.cmd = IPV8_CMD_ROUTE_ADD,
@@ -174,6 +291,20 @@ static const struct genl_ops ipv8_ops[] = {
 	}, {
 		.cmd = IPV8_CMD_ROUTE_LIST,
 		.dumpit = ipv8_nl_route_list,
+	}, {
+		.cmd = IPV8_CMD_NEIGH_ADD,
+		.flags = GENL_ADMIN_PERM,
+		.doit = ipv8_nl_neigh_add,
+	}, {
+		.cmd = IPV8_CMD_NEIGH_DEL,
+		.flags = GENL_ADMIN_PERM,
+		.doit = ipv8_nl_neigh_del,
+	}, {
+		.cmd = IPV8_CMD_NEIGH_GET,
+		.doit = ipv8_nl_neigh_get,
+	}, {
+		.cmd = IPV8_CMD_NEIGH_LIST,
+		.dumpit = ipv8_nl_neigh_list,
 	},
 };
 

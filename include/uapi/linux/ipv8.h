@@ -74,6 +74,7 @@ enum {
 	IPV8_CMD_ADDR_DEL,
 	IPV8_CMD_STAT_GET,
 	IPV8_CMD_ROUTE_LIST,	/* dumpit: dump the whole FIB */
+	IPV8_CMD_NEIGH_LIST,	/* dumpit: dump the neighbor cache */
 	__IPV8_CMD_MAX
 };
 
@@ -94,6 +95,7 @@ enum {
 	IPV8_ATTR_IFINDEX,	/* be32 */
 	IPV8_ATTR_FLAGS,	/* be32 */
 	IPV8_ATTR_TUNNEL_V4,	/* be32, outer IPv4 tunnel destination */
+	IPV8_ATTR_LLADDR,	/* 6-byte L2 (MAC) address of the neighbor */
 	__IPV8_ATTR_MAX
 };
 

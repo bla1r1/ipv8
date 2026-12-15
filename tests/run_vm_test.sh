@@ -79,6 +79,25 @@ echo "=== Injecting live IPv8 packets ==="
 test_vm_packets || { echo "=== VM_TEST_FAIL: packets ==="; poweroff -f; }
 sleep 1
 
+echo "=== Managing the IPv8 neighbor cache ==="
+ipv8ctl neigh add 64512-10.0.0.1 lladdr 02:11:22:33:44:55 dev ipv80 || { echo "=== VM_TEST_FAIL: neigh add ==="; poweroff -f; }
+
+NEIGH="$(ipv8ctl neigh get 64512-10.0.0.1 dev ipv80)"
+echo "$NEIGH"
+echo "$NEIGH" | grep -q "02:11:22:33:44:55" || { echo "=== VM_TEST_FAIL: neigh get lladdr ==="; poweroff -f; }
+
+NEIGH="$(ipv8ctl neigh list)"
+echo "$NEIGH"
+echo "$NEIGH" | grep -q "64512-10.0.0.1 lladdr 02:11:22:33:44:55" || { echo "=== VM_TEST_FAIL: neigh list ==="; poweroff -f; }
+
+ipv8ctl neigh del 64512-10.0.0.1 dev ipv80 || { echo "=== VM_TEST_FAIL: neigh del ==="; poweroff -f; }
+NEIGH="$(ipv8ctl neigh list)"
+echo "$NEIGH"
+if echo "$NEIGH" | grep -q "02:11:22:33:44:55"; then
+  echo "=== VM_TEST_FAIL: neigh still present after del ==="
+  poweroff -f
+fi
+
 echo "=== Reading kernel stats via Generic Netlink ==="
 STATS="$(ipv8ctl stats)"
 echo "$STATS"

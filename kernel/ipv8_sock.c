@@ -258,6 +258,8 @@ static int ipv8_sendmsg(struct socket *sock, struct msghdr *msg, size_t len)
 	}
 	if (oif > 0) {
 		struct net_device *out;
+		const u8 *lladdr = NULL;
+		struct ipv8_neigh neigh;
 
 		rcu_read_lock();
 		out = dev_get_by_index_rcu(sock_net(sk), oif);
@@ -268,8 +270,19 @@ static int ipv8_sendmsg(struct socket *sock, struct msghdr *msg, size_t len)
 			return -ENODEV;
 		}
 		skb->dev = out;
-		dev_queue_xmit(skb);
+		/*
+		 * ARP8-style resolution: when the neighbor cache holds a
+		 * link-layer address for (daddr_rn, daddr_la, oif), stamp it
+		 * into the L2 header so the frame can reach the neighbour.
+		 */
+		if (out->addr_len == ETH_ALEN &&
+		    !ipv8_neigh_get_one(drn, dla, oif, &neigh))
+			lladdr = neigh.lladdr;
 		rcu_read_unlock();
+		if (lladdr)
+			dev_hard_header(skb, out, ETH_P_IPV8, lladdr, NULL,
+					skb->len);
+		dev_queue_xmit(skb);
 		release_sock(sk);
 		return (int)len;
 	}

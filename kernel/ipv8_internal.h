@@ -8,6 +8,7 @@
 #include <linux/rcupdate.h>
 #include <linux/spinlock.h>
 #include <linux/atomic.h>
+#include <linux/if_ether.h>
 #include <linux/netdevice.h>
 #include <linux/genetlink.h>
 #include <uapi/linux/ipv8.h>
@@ -15,6 +16,10 @@
 #define IPV8_MAX_PREFIX_LEN	32
 #define IPV8_DEV_NAME		"ipv80"
 #define IPV8_DEV_NAME_LEN	IFNAMSIZ
+
+/* Neighbor cache entry flags. */
+#define IPV8_NEIGH_FLAG_PERMANENT	0x1u
+#define IPV8_NEIGH_FLAG_LLADDR_SET	0x2u
 
 /*
  * Statistics reply attributes.  Numbered above the uapi IPV8_ATTR_* range so
@@ -47,6 +52,16 @@ struct ipv8_route {
 	__be32 tunnel_v4_dst;		/* outer IPv4 tunnel destination, 0 = none */
 };
 
+struct ipv8_neigh {
+	struct list_head list;		/* RCU-protected neighbor chain */
+	struct rcu_head rcu;
+	__be32 rn;			/* exact-match route number */
+	__be32 la;			/* local address (IPv4 form) */
+	int oif;			/* output ifindex, 0 = any */
+	u32 flags;			/* IPV8_NEIGH_FLAG_* */
+	u8 lladdr[ETH_ALEN];		/* link-layer (MAC) address */
+};
+
 struct ipv8_stats {
 	atomic64_t rx_packets;
 	atomic64_t rx_bytes;
@@ -70,6 +85,19 @@ struct ipv8_route *ipv8_fib_lookup(__be32 rn, __be32 la);
 int ipv8_fib_get_at(unsigned int index, struct ipv8_route *out);
 void ipv8_fib_flush(void);
 unsigned int ipv8_fib_count(void);
+
+/* kernel/ipv8_neigh.c */
+int ipv8_neigh_init(void);
+void ipv8_neigh_exit(void);
+int ipv8_neigh_add(__be32 rn, __be32 la, int oif, u32 flags,
+		   const u8 lladdr[ETH_ALEN]);
+int ipv8_neigh_del(__be32 rn, __be32 la, int oif);
+struct ipv8_neigh *ipv8_neigh_lookup(__be32 rn, __be32 la, int oif);
+int ipv8_neigh_get_one(__be32 rn, __be32 la, int oif,
+		       struct ipv8_neigh *out);
+int ipv8_neigh_get_at(unsigned int index, struct ipv8_neigh *out);
+void ipv8_neigh_flush(void);
+unsigned int ipv8_neigh_count(void);
 
 /* kernel/ipv8_dev.c */
 int ipv8_dev_init(void);
