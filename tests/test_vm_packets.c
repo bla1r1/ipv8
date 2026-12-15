@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <linux/if_packet.h>
 #include <net/if.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -62,6 +63,8 @@ int main(void)
 	struct sockaddr_ll sll;
 	size_t len;
 	int fd;
+	int rx_fd;
+	int tx_fd;
 
 	/* Build ICMP Echo Request payload for Test A */
 	memset(icmp, 0, sizeof(icmp));
@@ -124,5 +127,105 @@ int main(void)
 	}
 	close(fd);
 	printf("Test B sent (%zu bytes ETH_P_IPV8 -> 8-in-4 tunnel)\n", 14 + len);
+
+	/* Test C: AF_INET8 SOCK_DGRAM send/recv over the 8-in-4 tunnel */
+	{
+		struct sockaddr_in8 rx_addr;
+		struct sockaddr_in8 tx_addr;
+		struct sockaddr_in8 peer;
+		struct pollfd pfd;
+		static const char msg[] = "ping-ipv8-sock";
+		char buf[128];
+		socklen_t plen;
+		ssize_t n;
+		int rc;
+
+		rx_fd = socket(AF_INET8, SOCK_DGRAM, 0);
+		if (rx_fd < 0) {
+			perror("socket(AF_INET8, SOCK_DGRAM) rx");
+			return 1;
+		}
+		tx_fd = socket(AF_INET8, SOCK_DGRAM, 0);
+		if (tx_fd < 0) {
+			perror("socket(AF_INET8, SOCK_DGRAM) tx");
+			close(rx_fd);
+			return 1;
+		}
+
+		memset(&rx_addr, 0, sizeof(rx_addr));
+		rx_addr.sin8_family = AF_INET8;
+		rx_addr.sin8_port = htons(12345);
+		rx_addr.sin8_rn = htonl(64512u);
+		rx_addr.sin8_la = htonl(0x0a000001u);
+		if (bind(rx_fd, (struct sockaddr *)&rx_addr, sizeof(rx_addr)) < 0) {
+			perror("bind(rx 12345)");
+			close(rx_fd);
+			close(tx_fd);
+			return 1;
+		}
+
+		memset(&tx_addr, 0, sizeof(tx_addr));
+		tx_addr.sin8_family = AF_INET8;
+		tx_addr.sin8_port = htons(12346);
+		tx_addr.sin8_rn = htonl(64512u);
+		tx_addr.sin8_la = htonl(0x0a000002u);
+		if (bind(tx_fd, (struct sockaddr *)&tx_addr, sizeof(tx_addr)) < 0) {
+			perror("bind(tx 12346)");
+			close(rx_fd);
+			close(tx_fd);
+			return 1;
+		}
+
+		memset(&tx_addr, 0, sizeof(tx_addr));
+		tx_addr.sin8_family = AF_INET8;
+		tx_addr.sin8_port = htons(12345);
+		tx_addr.sin8_rn = htonl(64512u);
+		tx_addr.sin8_la = htonl(0x0a000001u);
+		if (sendto(tx_fd, msg, sizeof(msg) - 1, 0,
+			   (struct sockaddr *)&tx_addr, sizeof(tx_addr)) < 0) {
+			perror("sendto(AF_INET8)");
+			close(rx_fd);
+			close(tx_fd);
+			return 1;
+		}
+
+		memset(&pfd, 0, sizeof(pfd));
+		pfd.fd = rx_fd;
+		pfd.events = POLLIN;
+		rc = poll(&pfd, 1, 2000);
+		if (rc <= 0) {
+			fprintf(stderr, "poll(rx) rc=%d errno=%d (%s)\n",
+				rc, errno, strerror(errno));
+			close(rx_fd);
+			close(tx_fd);
+			return 1;
+		}
+
+		memset(&peer, 0, sizeof(peer));
+		plen = sizeof(peer);
+		n = recvfrom(rx_fd, buf, sizeof(buf), 0,
+			     (struct sockaddr *)&peer, &plen);
+		if (n != (ssize_t)(sizeof(msg) - 1) ||
+		    memcmp(buf, msg, sizeof(msg) - 1) != 0 ||
+		    (size_t)plen != sizeof(peer) ||
+		    peer.sin8_family != AF_INET8 ||
+		    peer.sin8_port != htons(12346) ||
+		    peer.sin8_rn != htonl(64512u) ||
+		    peer.sin8_la != htonl(0x0a000002u)) {
+			fprintf(stderr,
+				"Test C mismatch: n=%zd plen=%u fam=%u port=%u rn=%08x la=%08x\n",
+				n, (unsigned)plen, (unsigned)peer.sin8_family,
+				(unsigned)ntohs(peer.sin8_port),
+				(unsigned)ntohl(peer.sin8_rn),
+				(unsigned)ntohl(peer.sin8_la));
+			close(rx_fd);
+			close(tx_fd);
+			return 1;
+		}
+
+		close(rx_fd);
+		close(tx_fd);
+	}
+	printf("Test C passed (AF_INET8 SOCK_DGRAM via 8-in-4 tunnel)\n");
 	return 0;
 }

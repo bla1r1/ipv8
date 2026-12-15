@@ -92,6 +92,7 @@ V4="$(get_stat rx_v4_compat)"
 FWD="$(get_stat fwd_packets)"
 RTUN="$(get_stat rx_tun_pkts)"
 TTUN="$(get_stat tx_tun_pkts)"
+TX="$(get_stat tx_packets)"
 
 echo "=== Removing routes & unloading ipv8.ko ==="
 ipv8ctl route del 64513-10.0.0.0/24 || { echo "=== VM_TEST_FAIL: vrf route del ==="; poweroff -f; }
@@ -103,10 +104,10 @@ dmesg | grep -E "ipv8|BUG:|WARNING:|Call Trace|Oops" || true
 
 if dmesg | grep -qE "BUG:|WARNING:|Call Trace|Oops"; then
   echo "=== VM_TEST_FAIL: kernel warning/oops in dmesg ==="
-elif [ "${RX:-0}" -ge 3 ] && [ "${V4:-0}" -ge 1 ] && [ "${FWD:-0}" -ge 1 ] && [ "${RTUN:-0}" -ge 2 ] && [ "${TTUN:-0}" -ge 1 ]; then
+elif [ "${RX:-0}" -ge 4 ] && [ "${V4:-0}" -ge 1 ] && [ "${FWD:-0}" -ge 1 ] && [ "${RTUN:-0}" -ge 3 ] && [ "${TTUN:-0}" -ge 2 ] && [ "${TX:-0}" -ge 1 ]; then
   echo "=== VM_TEST_PASS ==="
 else
-  echo "=== VM_TEST_FAIL: stats rx=$RX v4=$V4 fwd=$FWD rtun=$RTUN ttun=$TTUN ==="
+  echo "=== VM_TEST_FAIL: stats rx=$RX v4=$V4 fwd=$FWD rtun=$RTUN ttun=$TTUN tx=$TX ==="
 fi
 
 poweroff -f
