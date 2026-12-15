@@ -51,8 +51,10 @@ static netdev_tx_t ipv8_xmit(struct sk_buff *skb, struct net_device *dev)
 	atomic64_inc(&ipv8_stats.tx_packets);
 	atomic64_add(skb->len, &ipv8_stats.tx_bytes);
 
-	if (fwd_mode == IPV8_FWD_VRF)
-		goto drop;	/* VRF forwarding is a later milestone */
+	if (fwd_mode == IPV8_FWD_VRF) {
+		ipv8_vrf_forward(skb, hlen, iph->daddr_rn, oif);
+		return NETDEV_TX_OK;
+	}
 
 	if (tunnel_v4_dst != 0) {
 		ipv8_tunnel_xmit(skb, tunnel_v4_dst);

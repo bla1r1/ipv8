@@ -83,6 +83,8 @@ void ipv8_genl_exit(void);
 /* kernel/ipv8_main.c */
 int ipv8_hdr_csum_ok(const struct sk_buff *skb, unsigned int hlen);
 int ipv8_rcv_skb(struct sk_buff *skb);
+int ipv8_vrf_forward(struct sk_buff *skb, unsigned int hlen, __be32 daddr_rn,
+		     int oif);
 __sum16 ipv8_hdr_calc_csum(struct ipv8hdr *iph, unsigned int hlen);
 
 /* kernel/ipv8_tunnel.c */

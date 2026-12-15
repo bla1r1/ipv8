@@ -69,6 +69,12 @@ echo "$ROUTES"
 echo "$ROUTES" | grep -q "64512-10.0.0.0/24" || { echo "=== VM_TEST_FAIL: route list missing locator ==="; poweroff -f; }
 echo "$ROUTES" | grep -q "127.0.0.1" || { echo "=== VM_TEST_FAIL: route list missing tunnel v4 ==="; poweroff -f; }
 
+echo "=== Adding VRF forwarding route ==="
+ipv8ctl route add 64513-10.0.0.0/24 dev lo mode vrf || { echo "=== VM_TEST_FAIL: vrf route add ==="; poweroff -f; }
+ROUTES="$(ipv8ctl route list)"
+echo "$ROUTES"
+echo "$ROUTES" | grep -q "64513-10.0.0.0/24 mode vrf" || { echo "=== VM_TEST_FAIL: vrf route list ==="; poweroff -f; }
+
 echo "=== Injecting live IPv8 packets ==="
 test_vm_packets || { echo "=== VM_TEST_FAIL: packets ==="; poweroff -f; }
 sleep 1
@@ -87,7 +93,8 @@ FWD="$(get_stat fwd_packets)"
 RTUN="$(get_stat rx_tun_pkts)"
 TTUN="$(get_stat tx_tun_pkts)"
 
-echo "=== Removing route & unloading ipv8.ko ==="
+echo "=== Removing routes & unloading ipv8.ko ==="
+ipv8ctl route del 64513-10.0.0.0/24 || { echo "=== VM_TEST_FAIL: vrf route del ==="; poweroff -f; }
 ipv8ctl route del 64512-10.0.0.0/24 || { echo "=== VM_TEST_FAIL: route del ==="; poweroff -f; }
 rmmod ipv8 || { echo "=== VM_TEST_FAIL: rmmod ==="; poweroff -f; }
 

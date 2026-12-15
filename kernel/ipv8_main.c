@@ -46,16 +46,13 @@ __sum16 ipv8_hdr_calc_csum(struct ipv8hdr *iph, unsigned int hlen)
  * Strip the 8-byte route-number block (converting 28B IPv8 header with RN=0
  * into a standard 20B IPv4 header) and re-inject into Linux's IPv4 stack.
  */
-static int ipv8_v4_fallback(struct sk_buff *skb, unsigned int hlen)
+static int ipv8_repack_v4(struct sk_buff *skb, unsigned int hlen)
 {
 	struct ipv8hdr old;
 	struct iphdr *ip4;
 
-	if (!skb->dev || skb_ensure_writable(skb, hlen)) {
-		atomic64_inc(&ipv8_stats.rx_dropped);
-		kfree_skb(skb);
-		return NET_RX_DROP;
-	}
+	if (!skb->dev || skb_ensure_writable(skb, hlen))
+		return -1;
 
 	old = *ipv8_hdr(skb);
 	skb_scrub_packet(skb, false);
@@ -82,7 +79,62 @@ static int ipv8_v4_fallback(struct sk_buff *skb, unsigned int hlen)
 	skb_reset_network_header(skb);
 	skb_set_transport_header(skb, ip4->ihl * 4);
 
+	return 0;
+}
+
+static int ipv8_v4_fallback(struct sk_buff *skb, unsigned int hlen)
+{
+	if (ipv8_repack_v4(skb, hlen)) {
+		atomic64_inc(&ipv8_stats.rx_dropped);
+		kfree_skb(skb);
+		return NET_RX_DROP;
+	}
+
 	netif_rx(skb);
+	return NET_RX_SUCCESS;
+}
+
+/*
+ * VRF forwarding mode (draft-thain-ipv8-03 §5.2 / §8): hand the decapsulated
+ * IPv4 packet to the "ipv8-asn-<RN>" VRF device of the destination route
+ * number, falling back to the route's output device when that VRF is absent.
+ */
+int ipv8_vrf_forward(struct sk_buff *skb, unsigned int hlen, __be32 daddr_rn,
+		     int oif)
+{
+	char vrf_name[IFNAMSIZ];
+	struct net *net;
+	struct net_device *vrf;
+
+	/* skb_scrub_packet() may clear skb->dev, so resolve the netns first. */
+	net = dev_net(skb->dev);
+
+	if (ipv8_repack_v4(skb, hlen)) {
+		atomic64_inc(&ipv8_stats.rx_dropped);
+		kfree_skb(skb);
+		return NET_RX_DROP;
+	}
+
+	snprintf(vrf_name, sizeof(vrf_name), "ipv8-asn-%u", ntohl(daddr_rn));
+
+	rcu_read_lock();
+	vrf = dev_get_by_name_rcu(net, vrf_name);
+	if (!vrf && oif > 0)
+		vrf = dev_get_by_index_rcu(net, oif);
+	if (!vrf || !(vrf->flags & IFF_UP)) {
+		rcu_read_unlock();
+		atomic64_inc(&ipv8_stats.rx_dropped);
+		kfree_skb(skb);
+		return NET_RX_DROP;
+	}
+
+	dev_hold(vrf);
+	skb->dev = vrf;
+	rcu_read_unlock();
+
+	atomic64_inc(&ipv8_stats.fwd_packets);
+	netif_rx(skb);
+	dev_put(vrf);
 	return NET_RX_SUCCESS;
 }
 
@@ -141,7 +193,7 @@ int ipv8_rcv_skb(struct sk_buff *skb)
 	rcu_read_unlock();
 
 	if (fwd_mode == IPV8_FWD_VRF)
-		goto drop;	/* VRF forwarding: later milestone */
+		return ipv8_vrf_forward(skb, hlen, iph->daddr_rn, oif);
 
 	if (unlikely(skb_ensure_writable(skb, hlen)))
 		goto drop;
