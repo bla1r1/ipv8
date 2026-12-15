@@ -16,6 +16,49 @@ struct ipv8_net {
 
 static unsigned int ipv8_net_id;
 
+/*
+ * Forward @skb out of @oif, stamping the neighbor cache link-layer address into
+ * the L2 header when one is known (ARP8-style resolution).  Always consumes
+ * @skb.  Returns 0 on success or a negative errno.
+ */
+int ipv8_dev_xmit_oif(struct net *net, struct sk_buff *skb, int oif,
+		      __be32 daddr_rn, __be32 daddr_la, bool scrub)
+{
+	struct ipv8_neigh neigh;
+	const u8 *lladdr = NULL;
+	struct net_device *out;
+	bool has_ll = false;
+	int err;
+
+	if (oif <= 0)
+		return -EINVAL;
+
+	rcu_read_lock();
+	out = dev_get_by_index_rcu(net, oif);
+	if (!out) {
+		rcu_read_unlock();
+		kfree_skb(skb);
+		return -ENODEV;
+	}
+	if (out->addr_len == ETH_ALEN &&
+	    !ipv8_neigh_get_one(daddr_rn, daddr_la, oif, &neigh)) {
+		lladdr = neigh.lladdr;
+		has_ll = true;
+	}
+	dev_hold(out);
+	rcu_read_unlock();
+
+	if (scrub)
+		skb_scrub_packet(skb, false);
+	skb->dev = out;
+	if (has_ll)
+		dev_hard_header(skb, out, ETH_P_IPV8, lladdr, NULL, skb->len);
+	err = dev_queue_xmit(skb);
+	dev_put(out);
+
+	return err;
+}
+
 static netdev_tx_t ipv8_xmit(struct sk_buff *skb, struct net_device *dev)
 {
 	struct ipv8hdr _iph, *iph;
@@ -67,19 +110,13 @@ static netdev_tx_t ipv8_xmit(struct sk_buff *skb, struct net_device *dev)
 		return NETDEV_TX_OK;
 	}
 
-	if (oif > 0) {
-		struct net_device *out;
-
-		rcu_read_lock();
-		out = dev_get_by_index_rcu(dev_net(dev), oif);
-		if (out && out != dev) {
-			skb_scrub_packet(skb, false);
-			skb->dev = out;
-			dev_queue_xmit(skb);
-			rcu_read_unlock();
-			return NETDEV_TX_OK;
+	if (oif > 0 && oif != dev->ifindex) {
+		if (ipv8_dev_xmit_oif(dev_net(dev), skb, oif, iph->daddr_rn,
+				      iph->daddr_la, true) < 0) {
+			dev->stats.tx_dropped++;
+			atomic64_inc(&ipv8_stats.rx_dropped);
 		}
-		rcu_read_unlock();
+		return NETDEV_TX_OK;
 	}
 
 	atomic64_inc(&ipv8_stats.fwd_packets);

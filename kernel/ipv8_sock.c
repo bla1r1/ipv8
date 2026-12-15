@@ -6,6 +6,9 @@
 #include <linux/udp.h>
 #include <linux/if_ether.h>
 #include <linux/netdevice.h>
+#include <linux/capability.h>
+#include <linux/rcupdate.h>
+#include <net/net_namespace.h>
 #include <uapi/linux/ipv8.h>
 #include "ipv8_internal.h"
 
@@ -100,12 +103,29 @@ static int ipv8_bind(struct socket *sock, ipv8_sockaddr_t *a, int len)
 	DECLARE_SOCKADDR(struct sockaddr_in8 *, sin8, a);
 	struct sock *sk = sock->sk;
 	struct ipv8_sock *isk = ipv8_sk(sk);
+	bool local;
 	__be16 port;
 	int err = 0;
 	if (len < (int)sizeof(*sin8))
 		return -EINVAL;
 	if (sin8->sin8_family != AF_INET8)
 		return -EAFNOSUPPORT;
+	/* Privileged ports need CAP_NET_BIND_SERVICE, like AF_INET. */
+	if (sin8->sin8_port && ntohs(sin8->sin8_port) < 1024 &&
+	    !ns_capable(sock_net(sk)->user_ns, CAP_NET_BIND_SERVICE))
+		return -EACCES;
+	/*
+	 * Binding a locator that is not configured on this host would let an
+	 * unprivileged process impersonate another node's address.
+	 */
+	if ((sin8->sin8_rn || sin8->sin8_la) && ipv8_addr_count() > 0) {
+		rcu_read_lock();
+		local = ipv8_addr_is_local(sin8->sin8_rn, sin8->sin8_la, -1);
+		rcu_read_unlock();
+		if (!local &&
+		    !ns_capable(sock_net(sk)->user_ns, CAP_NET_ADMIN))
+			return -EADDRNOTAVAIL;
+	}
 	lock_sock(sk);
 	port = sin8->sin8_port ? sin8->sin8_port : ipv8_new_port();
 	if (ipv8_busy(sk, port, sin8->sin8_rn, sin8->sin8_la))
@@ -173,7 +193,9 @@ static int ipv8_sendmsg(struct socket *sock, struct msghdr *msg, size_t len)
 	__be16 dport;
 	int mode = 0, oif = 0, err;
 
-	if (len > 0xFFFF - sizeof(struct udphdr))
+	if (msg->msg_name && msg->msg_namelen < (int)sizeof(*sin8))
+		return -EINVAL;
+	if (len > 0xFFFFu - IPV8_MIN_HDR_LEN - sizeof(struct udphdr))
 		return -EMSGSIZE;
 	if (sin8) {
 		if (sin8->sin8_family != AF_INET8 || !sin8->sin8_port)
@@ -257,34 +279,10 @@ static int ipv8_sendmsg(struct socket *sock, struct msghdr *msg, size_t len)
 		return (int)len;
 	}
 	if (oif > 0) {
-		struct net_device *out;
-		const u8 *lladdr = NULL;
-		struct ipv8_neigh neigh;
-
-		rcu_read_lock();
-		out = dev_get_by_index_rcu(sock_net(sk), oif);
-		if (!out) {
-			rcu_read_unlock();
-			kfree_skb(skb);
-			release_sock(sk);
-			return -ENODEV;
-		}
-		skb->dev = out;
-		/*
-		 * ARP8-style resolution: when the neighbor cache holds a
-		 * link-layer address for (daddr_rn, daddr_la, oif), stamp it
-		 * into the L2 header so the frame can reach the neighbour.
-		 */
-		if (out->addr_len == ETH_ALEN &&
-		    !ipv8_neigh_get_one(drn, dla, oif, &neigh))
-			lladdr = neigh.lladdr;
-		rcu_read_unlock();
-		if (lladdr)
-			dev_hard_header(skb, out, ETH_P_IPV8, lladdr, NULL,
-					skb->len);
-		dev_queue_xmit(skb);
+		err = ipv8_dev_xmit_oif(sock_net(sk), skb, oif, drn, dla,
+					true);
 		release_sock(sk);
-		return (int)len;
+		return err < 0 ? err : (int)len;
 	}
 	skb->dev = ipv8_dev_get(sock_net(sk));
 	if (!skb->dev) {
@@ -398,6 +396,7 @@ int ipv8_sock_rcv(struct net *net, struct sk_buff *skb,
 	struct udphdr *uh;
 	struct ipv8_sock *isk;
 	struct sock *sk;
+	bool local;
 	int err;
 
 	if (iph->protocol != IPPROTO_UDP)
@@ -413,11 +412,28 @@ int ipv8_sock_rcv(struct net *net, struct sk_buff *skb,
 	isk = ipv8_sock_find(net, uh->dest, iph->daddr_rn, iph->daddr_la);
 	if (isk) {
 		struct ipv8_skb_cb *cb = IPV8_CB(skb);
-		cb->saddr_rn = iph->saddr_rn;
-		cb->saddr_la = iph->saddr_la;
-		cb->sport = uh->source;
-		sk = &isk->sk;
-		sock_hold(sk);
+
+		/*
+		 * A wildcard socket (no rn/la bound) must not receive transit
+		 * packets addressed to a locator this host does not own.
+		 */
+		if (!isk->bind_rn && !isk->bind_la && ipv8_addr_count() > 0) {
+			rcu_read_lock();
+			local = ipv8_addr_is_local(iph->daddr_rn,
+						   iph->daddr_la, -1);
+			rcu_read_unlock();
+			if (!local)
+				isk = NULL;
+		}
+		if (isk) {
+			cb->saddr_rn = iph->saddr_rn;
+			cb->saddr_la = iph->saddr_la;
+			cb->sport = uh->source;
+			sk = &isk->sk;
+			sock_hold(sk);
+		} else {
+			sk = NULL;
+		}
 	} else {
 		sk = NULL;
 	}

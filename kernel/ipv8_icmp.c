@@ -37,17 +37,8 @@ static void ipv8_icmp_xmit(struct net *net, struct sk_buff *nskb,
 	}
 
 	if (oif > 0) {
-		struct net_device *out;
-
-		rcu_read_lock();
-		out = dev_get_by_index_rcu(net, oif);
-		if (out) {
-			nskb->dev = out;
-			dev_queue_xmit(nskb);
-			rcu_read_unlock();
-			return;
-		}
-		rcu_read_unlock();
+		ipv8_dev_xmit_oif(net, nskb, oif, daddr_rn, daddr_la, false);
+		return;
 	}
 
 	kfree_skb(nskb);
@@ -73,6 +64,8 @@ void ipv8_icmp_send_error(struct net *net, struct sk_buff *orig_skb,
 
 		if (!pskb_may_pull(orig_skb, orig_hlen + sizeof(*oic)))
 			return;
+		/* pskb_may_pull() may have reallocated skb->head. */
+		orig_iph = (const struct ipv8hdr *)orig_skb->data;
 		oic = (const struct icmphdr *)(orig_skb->data + orig_hlen);
 		switch (oic->type) {
 		case ICMP_DEST_UNREACH:

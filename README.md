@@ -22,7 +22,8 @@ Out-of-tree Linux kernel module implementing Internet Protocol Version 8 (IPv8) 
 - **Native EtherType:** `0x8080` (`ETH_P_IPV8`)
 - **IPv4-Compatible EtherType:** `0x0800` (`ETH_P_IP`) when destination is at segment's Primary RN
 - **Linux Socket Family:** `AF_INET8` — the draft's reference value is `46` (§7.3); this prototype reuses the retired `19` slot because stock Linux has `AF_MAX == 46` (see `include/uapi/linux/ipv8.h`)
-- **Forwarding Modes:** `native` (bare RN forwarding table) and `vrf` (bound to `ipv8-asn-<RN>` VRF)
+- **Forwarding Modes:** `native` (bare RN forwarding table) and `vrf` (bound to the `vrf8-<hex RN>` VRF device)
+- **VRF Device Naming:** VRF lookups use the fixed-width `vrf8-%08x` name (14 bytes, unique for every 32-bit RN). The decimal `ipv8-asn-<RN>` form is still honoured as a fallback for RN ≤ 999999, but note that `IFNAMSIZ` (16 bytes incl. NUL) truncates `ipv8-asn-1000000` to `ipv8-asn-100000`, which would collide with RN 100000 — hence the hex form is preferred
 
 ## Implemented Modules
 - `include/uapi/linux/ipv8.h` — Shared UAPI header (`struct ipv8_addr`, `struct ipv8hdr`, `ETH_P_IPV8`, Generic Netlink attributes/commands, locator helpers)
@@ -32,9 +33,9 @@ Out-of-tree Linux kernel module implementing Internet Protocol Version 8 (IPv8) 
   - `ipv8_neigh.c` — Neighbor cache (RN/LA → link address, permanent and dynamic entries)
   - `ipv8_addr.c` — Per-interface IPv8 address management (Primary/Secondary RN, LA)
   - `ipv8_icmp.c` — ICMPv8 echo request/reply and destination-unreachable generation
-  - `ipv8_dev.c` — Virtual `net_device` (`ipv80`) for TX/RX, per-CPU statistics, `ip link` integration
-  - `ipv8_tunnel.c` — 8-in-4 tunneling (IPv8 encapsulated in IPv4) and decapsulation
-  - `ipv8_sock.c` — `AF_INET8` `SOCK_DGRAM` socket family (`bind`/`connect`/`sendmsg`/`recvmsg`/`getname`)
+  - `ipv8_dev.c` — Virtual `net_device` (`ipv80`) for TX/RX, per-CPU statistics, `ip link` integration, shared L2 forwarding helper `ipv8_dev_xmit_oif()` (neighbor-cache link-layer stamping)
+  - `ipv8_tunnel.c` — 8-in-4 tunneling (IPv8 encapsulated in IPv4) and decapsulation (outer IPv4 source must match a configured tunnel peer)
+  - `ipv8_sock.c` — `AF_INET8` `SOCK_DGRAM` socket family (`bind`/`connect`/`sendmsg`/`recvmsg`/`getname`); `bind()` enforces `CAP_NET_BIND_SERVICE` for ports < 1024 and `CAP_NET_ADMIN` for locators not configured on the host
   - `ipv8_netlink.c` — Generic Netlink family (`ipv8`) for configuring RN tables, routes, addresses, and interface Primary RN
   - `ipv8_compat.h` — Kernel version compatibility layer (see below)
   - `Kbuild` — Out-of-tree Kbuild

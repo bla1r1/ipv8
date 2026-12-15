@@ -23,17 +23,14 @@ static inline struct ipv8hdr *ipv8_hdr(const struct sk_buff *skb)
 /* RFC 1071 one's complement checksum over the IPv8 header. */
 int ipv8_hdr_csum_ok(const struct sk_buff *skb, unsigned int hlen)
 {
-	struct ipv8hdr buf, *iph;
-
-	if (hlen < IPV8_MIN_HDR_LEN || (hlen % 4) || hlen > sizeof(buf))
+	/*
+	 * IHL counts 32-bit words, so any hlen >= IPV8_MIN_HDR_LEN that is a
+	 * multiple of 4 is valid (up to 60 bytes of header + options).
+	 */
+	if (hlen < IPV8_MIN_HDR_LEN || (hlen % 4) || hlen > 60)
 		return 0;
 
-	iph = skb_header_pointer(skb, 0, sizeof(buf), &buf);
-	if (!iph)
-		return 0;
-
-	buf = *iph;
-	return ip_fast_csum((const void *)&buf, hlen / 4) == 0;
+	return csum_fold(skb_checksum(skb, 0, hlen, 0)) == 0;
 }
 
 __sum16 ipv8_hdr_calc_csum(struct ipv8hdr *iph, unsigned int hlen)
@@ -97,7 +94,7 @@ static int ipv8_v4_fallback(struct sk_buff *skb, unsigned int hlen)
 
 /*
  * VRF forwarding mode (draft-thain-ipv8-03 §5.2 / §8): hand the decapsulated
- * IPv4 packet to the "ipv8-asn-<RN>" VRF device of the destination route
+ * IPv4 packet to the "vrf8-<hex RN>" VRF device of the destination route
  * number, falling back to the route's output device when that VRF is absent.
  */
 int ipv8_vrf_forward(struct sk_buff *skb, unsigned int hlen, __be32 daddr_rn,
@@ -116,10 +113,23 @@ int ipv8_vrf_forward(struct sk_buff *skb, unsigned int hlen, __be32 daddr_rn,
 		return NET_RX_DROP;
 	}
 
-	snprintf(vrf_name, sizeof(vrf_name), "ipv8-asn-%u", ntohl(daddr_rn));
+	/*
+	 * VRF device names are limited to IFNAMSIZ (16) bytes, so the decimal
+	 * "ipv8-asn-<RN>" form truncates for RN >= 1000000 (e.g. 1000000 and
+	 * 100000 both become "ipv8-asn-100000").  Prefer the fixed-width
+	 * "vrf8-<hex RN>" form, which is unique for every 32-bit RN, and fall
+	 * back to the decimal name for small RNs.
+	 */
+	snprintf(vrf_name, sizeof(vrf_name), "vrf8-%08x",
+		 ntohl(daddr_rn));
 
 	rcu_read_lock();
 	vrf = dev_get_by_name_rcu(net, vrf_name);
+	if (!vrf && ntohl(daddr_rn) <= 999999u) {
+		snprintf(vrf_name, sizeof(vrf_name), "ipv8-asn-%u",
+			 ntohl(daddr_rn));
+		vrf = dev_get_by_name_rcu(net, vrf_name);
+	}
 	if (!vrf && oif > 0)
 		vrf = dev_get_by_index_rcu(net, oif);
 	if (!vrf || !(vrf->flags & IFF_UP)) {
@@ -141,9 +151,10 @@ int ipv8_vrf_forward(struct sk_buff *skb, unsigned int hlen, __be32 daddr_rn,
 
 int ipv8_rcv_skb(struct sk_buff *skb)
 {
+	struct net *net;
 	struct ipv8hdr *iph;
 	struct ipv8_route *rt;
-	unsigned int hlen;
+	unsigned int hlen, tot_len;
 	u8 fwd_mode;
 	int oif;
 	__be32 tunnel_v4_dst;
@@ -151,6 +162,13 @@ int ipv8_rcv_skb(struct sk_buff *skb)
 	skb = skb_share_check(skb, GFP_ATOMIC);
 	if (!skb)
 		return NET_RX_DROP;
+
+	/*
+	 * Frames addressed to another host must not reach the IPv8 stack.
+	 * (Tunnelled packets are scrubbed, so they stay PACKET_HOST.)
+	 */
+	if (skb->dev && skb->pkt_type == PACKET_OTHERHOST)
+		goto drop;
 
 	if (unlikely(!pskb_may_pull(skb, IPV8_MIN_HDR_LEN)))
 		goto drop;
@@ -165,8 +183,15 @@ int ipv8_rcv_skb(struct sk_buff *skb)
 	if (unlikely(!pskb_may_pull(skb, hlen)))
 		goto drop;
 	iph = ipv8_hdr(skb);
-	if (unlikely(ntohs(iph->tot_len) < hlen))
+
+	tot_len = ntohs(iph->tot_len);
+	if (unlikely(tot_len < hlen || tot_len > skb->len))
 		goto drop;
+	/* Trim Ethernet padding so the payload length matches tot_len. */
+	if (unlikely(pskb_trim_rcsum(skb, tot_len)))
+		goto drop;
+	iph = ipv8_hdr(skb);
+
 	if (unlikely(!ipv8_hdr_csum_ok(skb, hlen)))
 		goto drop;
 
@@ -179,17 +204,19 @@ int ipv8_rcv_skb(struct sk_buff *skb)
 		return ipv8_v4_fallback(skb, hlen);
 	}
 
-	if (ipv8_sock_rcv(skb->dev ? dev_net(skb->dev) : &init_net,
-			  skb, iph, hlen) == 0)
+	net = skb->dev ? dev_net(skb->dev) : &init_net;
+
+	if (ipv8_sock_rcv(net, skb, iph, hlen) == 0)
 		return NET_RX_SUCCESS;
 
-	if (ipv8_icmp_rcv(skb->dev ? dev_net(skb->dev) : &init_net, skb, iph,
-			  hlen) == 0)
+	if (ipv8_icmp_rcv(net, skb, iph, hlen) == 0)
 		return NET_RX_SUCCESS;
+
+	/* Both handlers may have pulled/linearized the skb: reload the header. */
+	iph = ipv8_hdr(skb);
 
 	if (unlikely(iph->ttl <= 1)) {
-		ipv8_icmp_send_error(skb->dev ? dev_net(skb->dev) : &init_net,
-				     skb, iph, hlen, ICMP_TIME_EXCEEDED,
+		ipv8_icmp_send_error(net, skb, iph, hlen, ICMP_TIME_EXCEEDED,
 				     ICMP_EXC_TTL);
 		goto drop;
 	}
@@ -198,8 +225,7 @@ int ipv8_rcv_skb(struct sk_buff *skb)
 	rt = ipv8_fib_lookup(iph->daddr_rn, iph->daddr_la);
 	if (!rt) {
 		rcu_read_unlock();
-		ipv8_icmp_send_error(skb->dev ? dev_net(skb->dev) : &init_net,
-				     skb, iph, hlen, ICMP_DEST_UNREACH,
+		ipv8_icmp_send_error(net, skb, iph, hlen, ICMP_DEST_UNREACH,
 				     ICMP_NET_UNREACH);
 		goto drop;
 	}
@@ -220,27 +246,20 @@ int ipv8_rcv_skb(struct sk_buff *skb)
 	atomic64_inc(&ipv8_stats.fwd_packets);
 
 	if (tunnel_v4_dst) {
-		struct net *net = skb->dev ? dev_net(skb->dev) : &init_net;
-
 		ipv8_tunnel_xmit(net, skb, tunnel_v4_dst);
 		return NET_RX_SUCCESS;
 	}
 
 	if (oif > 0) {
-		struct net_device *out;
-
-		rcu_read_lock();
-		out = dev_get_by_index_rcu(&init_net, oif);
-		if (out) {
-			skb_scrub_packet(skb, false);
-			skb->dev = out;
-			dev_queue_xmit(skb);
-			rcu_read_unlock();
-			return NET_RX_SUCCESS;
+		if (ipv8_dev_xmit_oif(net, skb, oif, iph->daddr_rn,
+				      iph->daddr_la, true) < 0) {
+			atomic64_inc(&ipv8_stats.rx_dropped);
+			return NET_RX_DROP;
 		}
-		rcu_read_unlock();
+		return NET_RX_SUCCESS;
 	}
 
+	/* No output device: the packet is not for us, drop it. */
 drop:
 	atomic64_inc(&ipv8_stats.rx_dropped);
 	kfree_skb(skb);

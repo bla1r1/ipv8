@@ -9,13 +9,25 @@ KO="$ROOT/kernel/ipv8.ko"
 CTL="$ROOT/build/ipv8ctl"
 E2E="$ROOT/build/test_vm_e2e"
 VETH="/lib/modules/$KREL/kernel/drivers/net/veth.ko.zst"
+VETH_DIR="/lib/modules/$KREL/kernel/drivers/net/veth"
 
-for f in "$KERNEL" "$KO" "$CTL" "$E2E" "$VETH"; do
+for f in "$KERNEL" "$KO" "$CTL" "$E2E"; do
   if [[ ! -f "$f" ]]; then
     echo "missing required file: $f" >&2
     exit 1
   fi
 done
+
+if [[ -f "$VETH" ]]; then
+  VETH_SRC="$VETH"
+elif [[ -f "$VETH_DIR.ko" ]]; then
+  VETH_SRC="$VETH_DIR.ko"
+elif [[ -f "$VETH_DIR.ko.zst" ]]; then
+  VETH_SRC="$VETH_DIR.ko.zst"
+else
+  echo "missing required file: veth.ko" >&2
+  exit 1
+fi
 
 TMP="$(mktemp -d /tmp/ipv8-e2e.XXXXXX)"
 trap 'rm -rf "$TMP"' EXIT
@@ -52,7 +64,11 @@ copy_libs "$INITRD_DIR/bin/busybox" || true
 cp "$KO" "$INITRD_DIR/ipv8.ko"
 cp "$CTL" "$INITRD_DIR/bin/ipv8ctl"
 cp "$E2E" "$INITRD_DIR/bin/test_vm_e2e"
-zstd -dc "$VETH" > "$INITRD_DIR/lib/modules/veth.ko"
+if [[ "$VETH_SRC" == *.zst ]]; then
+  zstd -dc "$VETH_SRC" > "$INITRD_DIR/lib/modules/veth.ko"
+else
+  cp "$VETH_SRC" "$INITRD_DIR/lib/modules/veth.ko"
+fi
 
 cat > "$INITRD_DIR/init" <<'EOF'
 #!/bin/sh
@@ -132,9 +148,52 @@ get_stat() {
 TTUN="$(get_stat tx_tun_pkts)"
 RTUN="$(get_stat rx_tun_pkts)"
 
-echo "=== Removing routes & unloading ipv8.ko ==="
 ipv8ctl route del 64512-10.0.0.1/32 || fail "route del hostA"
 ipv8ctl route del 64513-10.0.0.2/32 || fail "route del hostB"
+
+echo "=== Native veth test (no IPv4, no tunnel) ==="
+/sbin/ip netns add natA || fail "netns natA"
+/sbin/ip netns add natB || fail "netns natB"
+/sbin/ip link add natv0 type veth peer name natv1 || fail "nat veth pair"
+/sbin/ip link set natv0 netns natA || fail "move natv0"
+/sbin/ip link set natv1 netns natB || fail "move natv1"
+/sbin/ip netns exec natA /sbin/ip link set dev natv0 address 02:aa:bb:00:00:01 || fail "natA mac"
+/sbin/ip netns exec natB /sbin/ip link set dev natv1 address 02:aa:bb:00:00:02 || fail "natB mac"
+/sbin/ip netns exec natA /sbin/ip link set natv0 up || fail "natA natv0 up"
+/sbin/ip netns exec natB /sbin/ip link set natv1 up || fail "natB natv1 up"
+/sbin/ip netns exec natA /sbin/ip link set lo up || fail "natA lo"
+/sbin/ip netns exec natB /sbin/ip link set lo up || fail "natB lo"
+
+# Native ETH_P_IPV8 forwarding over plain Ethernet: no IPv4 address, no via4.
+/sbin/ip netns exec natA ipv8ctl neigh add 64513-10.0.0.2 lladdr 02:aa:bb:00:00:02 dev natv0 || fail "nat neigh add A"
+/sbin/ip netns exec natB ipv8ctl neigh add 64512-10.0.0.1 lladdr 02:aa:bb:00:00:01 dev natv1 || fail "nat neigh add B"
+/sbin/ip netns exec natA ipv8ctl route add 64513-10.0.0.2/32 dev natv0 mode native || fail "nat route add A"
+/sbin/ip netns exec natB ipv8ctl route add 64512-10.0.0.1/32 dev natv1 mode native || fail "nat route add B"
+
+/sbin/ip netns exec natB test_vm_e2e server 64513 10.0.0.2 8888 &
+NAT_SRV_PID=$!
+sleep 1
+/sbin/ip netns exec natA test_vm_e2e client 64512 10.0.0.1 64513 10.0.0.2 8888 || fail "native veth client"
+wait "$NAT_SRV_PID" || fail "native veth server"
+sleep 1
+
+# The native exchange must have produced fresh IPv8 traffic (tx_packets).
+NATIVE_STATS="$(ipv8ctl stats)"
+echo "$NATIVE_STATS"
+NATIVE="$(echo "$NATIVE_STATS" | awk '$1 == "tx_packets:" { print $2 }')"
+NATIVE="${NATIVE:-0}"
+echo "native veth tx_packets=$NATIVE"
+[ "$NATIVE" -ge 1 ] || fail "native veth tx_packets"
+
+echo "=== Removing native veth routes/neigh ==="
+/sbin/ip netns exec natA ipv8ctl route del 64513-10.0.0.2/32 || fail "nat route del A"
+/sbin/ip netns exec natB ipv8ctl route del 64512-10.0.0.1/32 || fail "nat route del B"
+/sbin/ip netns exec natA ipv8ctl neigh del 64513-10.0.0.2 dev natv0 || fail "nat neigh del A"
+/sbin/ip netns exec natB ipv8ctl neigh del 64512-10.0.0.1 dev natv1 || fail "nat neigh del B"
+/sbin/ip netns del natA || fail "netns del natA"
+/sbin/ip netns del natB || fail "netns del natB"
+
+echo "=== Unloading ipv8.ko ==="
 rmmod ipv8 || fail "rmmod ipv8"
 
 echo "=== Kernel dmesg (ipv8) ==="
@@ -142,10 +201,10 @@ dmesg | grep -E "ipv8|BUG:|WARNING:|Call Trace|Oops" || true
 
 if dmesg | grep -qE "BUG:|WARNING:|Call Trace|Oops"; then
   echo "=== VM_E2E_FAIL: kernel warning/oops in dmesg ==="
-elif [ "${TTUN:-0}" -ge 2 ] && [ "${RTUN:-0}" -ge 2 ]; then
+elif [ "${TTUN:-0}" -ge 2 ] && [ "${RTUN:-0}" -ge 2 ] && [ "${NATIVE:-0}" -ge 1 ]; then
   echo "=== VM_E2E_PASS ==="
 else
-  echo "=== VM_E2E_FAIL: stats ttun=$TTUN rtun=$RTUN ==="
+  echo "=== VM_E2E_FAIL: stats ttun=$TTUN rtun=$RTUN native=$NATIVE ==="
 fi
 
 poweroff -f

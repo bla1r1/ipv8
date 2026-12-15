@@ -14,7 +14,24 @@
 /* Decapsulation: an IPv4 payload carrying IPPROTO_IPV8. */
 static int ipv8_ip4_rcv(struct sk_buff *skb)
 {
+	const struct iphdr *outer;
+	__be32 outer_saddr;
+
+	/*
+	 * Only accept 8-in-4 packets from an IPv4 address this host actually
+	 * peers with (the tunnel destination of some FIB route), so an unrelated
+	 * IPv4 host cannot inject IPv8 traffic.
+	 */
+	outer = ip_hdr(skb);
+	outer_saddr = outer->saddr;
+	if (!ipv8_fib_has_tunnel_peer(outer_saddr)) {
+		atomic64_inc(&ipv8_stats.rx_dropped);
+		kfree_skb(skb);
+		return NET_RX_DROP;
+	}
+
 	if (!pskb_may_pull(skb, IPV8_MIN_HDR_LEN)) {
+		atomic64_inc(&ipv8_stats.rx_dropped);
 		kfree_skb(skb);
 		return NET_RX_DROP;
 	}

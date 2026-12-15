@@ -101,6 +101,7 @@ int ipv8_fib_add(__be32 rn, __be32 la, u8 prefix_len, u8 fwd_mode,
 int ipv8_fib_del(__be32 rn, __be32 la, u8 prefix_len);
 struct ipv8_route *ipv8_fib_lookup(__be32 rn, __be32 la);
 int ipv8_fib_get_at(unsigned int index, struct ipv8_route *out);
+bool ipv8_fib_has_tunnel_peer(__be32 peer_v4);
 void ipv8_fib_flush(void);
 unsigned int ipv8_fib_count(void);
 
@@ -132,6 +133,8 @@ unsigned int ipv8_addr_count(void);
 int ipv8_dev_init(void);
 void ipv8_dev_exit(void);
 struct net_device *ipv8_dev_get(struct net *net);
+int ipv8_dev_xmit_oif(struct net *net, struct sk_buff *skb, int oif,
+		      __be32 daddr_rn, __be32 daddr_la, bool scrub);
 
 /* kernel/ipv8_netlink.c */
 int ipv8_genl_init(void);

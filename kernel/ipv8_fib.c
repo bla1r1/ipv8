@@ -123,6 +123,30 @@ unsigned int ipv8_fib_count(void)
 	return n;
 }
 
+/*
+ * True when some FIB route tunnels towards @peer_v4.  Used by the decapsulation
+ * path to reject 8-in-4 packets from IPv4 sources this host never peers with.
+ */
+bool ipv8_fib_has_tunnel_peer(__be32 peer_v4)
+{
+	struct ipv8_route *rt;
+	bool found = false;
+
+	if (!peer_v4)
+		return false;
+
+	rcu_read_lock();
+	list_for_each_entry_rcu(rt, &ipv8_fib, list) {
+		if (rt->tunnel_v4_dst == peer_v4) {
+			found = true;
+			break;
+		}
+	}
+	rcu_read_unlock();
+
+	return found;
+}
+
 int ipv8_fib_get_at(unsigned int index, struct ipv8_route *out)
 {
 	struct ipv8_route *rt;
