@@ -268,8 +268,15 @@ static int __init ipv8_init(void)
 	if (err)
 		return err;
 
+	err = ipv8_addr_init();
+	if (err) {
+		ipv8_neigh_exit();
+		return err;
+	}
+
 	err = ipv8_genl_init();
 	if (err) {
+		ipv8_addr_exit();
 		ipv8_neigh_exit();
 		return err;
 	}
@@ -277,6 +284,7 @@ static int __init ipv8_init(void)
 	err = ipv8_dev_init();
 	if (err) {
 		ipv8_genl_exit();
+		ipv8_addr_exit();
 		ipv8_neigh_exit();
 		return err;
 	}
@@ -285,6 +293,7 @@ static int __init ipv8_init(void)
 	if (err) {
 		ipv8_dev_exit();
 		ipv8_genl_exit();
+		ipv8_addr_exit();
 		ipv8_neigh_exit();
 		return err;
 	}
@@ -294,6 +303,7 @@ static int __init ipv8_init(void)
 		ipv8_tunnel_exit();
 		ipv8_dev_exit();
 		ipv8_genl_exit();
+		ipv8_addr_exit();
 		ipv8_neigh_exit();
 		return err;
 	}
@@ -311,6 +321,7 @@ static void __exit ipv8_exit(void)
 	ipv8_tunnel_exit();
 	ipv8_dev_exit();
 	ipv8_genl_exit();
+	ipv8_addr_exit();
 	ipv8_neigh_exit();
 	ipv8_fib_flush();
 	pr_info("ipv8: unloaded\n");

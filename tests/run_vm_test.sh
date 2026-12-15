@@ -98,6 +98,20 @@ if echo "$NEIGH" | grep -q "02:11:22:33:44:55"; then
   poweroff -f
 fi
 
+echo "=== Managing local IPv8 interface addresses ==="
+ipv8ctl addr add 64512-10.0.0.1/24 dev ipv80 || { echo "=== VM_TEST_FAIL: addr add ==="; poweroff -f; }
+ADDRS="$(ipv8ctl addr list)"
+echo "$ADDRS"
+echo "$ADDRS" | grep -q "64512-10.0.0.1/24 dev" || { echo "=== VM_TEST_FAIL: addr list missing locator ==="; poweroff -f; }
+
+ipv8ctl addr del 64512-10.0.0.1/24 dev ipv80 || { echo "=== VM_TEST_FAIL: addr del ==="; poweroff -f; }
+ADDRS="$(ipv8ctl addr list)"
+echo "$ADDRS"
+if echo "$ADDRS" | grep -q "64512-10.0.0.1/24"; then
+  echo "=== VM_TEST_FAIL: addr still present after del ==="
+  poweroff -f
+fi
+
 echo "=== Reading kernel stats via Generic Netlink ==="
 STATS="$(ipv8ctl stats)"
 echo "$STATS"

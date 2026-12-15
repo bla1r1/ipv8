@@ -276,6 +276,80 @@ static int ipv8_nl_neigh_list(struct sk_buff *skb, struct netlink_callback *cb)
 	return skb->len;
 }
 
+/* Local interface address commands: (rn, la/prefix_len, ifindex) -> flags. */
+static int ipv8_nl_addr_add(struct sk_buff *skb, struct genl_info *info)
+{
+	__be32 rn = 0, la = 0;
+	u32 prefix = 0, ifindex = 0, flags = 0;
+
+	if (info->attrs[IPV8_ATTR_RN])
+		rn = nla_get_be32(info->attrs[IPV8_ATTR_RN]);
+	if (info->attrs[IPV8_ATTR_LA])
+		la = nla_get_be32(info->attrs[IPV8_ATTR_LA]);
+	if (info->attrs[IPV8_ATTR_PREFIX]) {
+		prefix = nla_get_u32(info->attrs[IPV8_ATTR_PREFIX]);
+		if (prefix > IPV8_MAX_PREFIX_LEN)
+			return -EINVAL;
+	}
+	if (info->attrs[IPV8_ATTR_IFINDEX])
+		ifindex = nla_get_u32(info->attrs[IPV8_ATTR_IFINDEX]);
+	if (info->attrs[IPV8_ATTR_FLAGS])
+		flags = nla_get_u32(info->attrs[IPV8_ATTR_FLAGS]);
+
+	return ipv8_addr_add(rn, la, (u8)prefix, (int)ifindex, flags);
+}
+
+static int ipv8_nl_addr_del(struct sk_buff *skb, struct genl_info *info)
+{
+	__be32 rn = 0, la = 0;
+	u32 prefix = 0, ifindex = 0;
+
+	if (info->attrs[IPV8_ATTR_RN])
+		rn = nla_get_be32(info->attrs[IPV8_ATTR_RN]);
+	if (info->attrs[IPV8_ATTR_LA])
+		la = nla_get_be32(info->attrs[IPV8_ATTR_LA]);
+	if (info->attrs[IPV8_ATTR_PREFIX]) {
+		prefix = nla_get_u32(info->attrs[IPV8_ATTR_PREFIX]);
+		if (prefix > IPV8_MAX_PREFIX_LEN)
+			return -EINVAL;
+	}
+	if (info->attrs[IPV8_ATTR_IFINDEX])
+		ifindex = nla_get_u32(info->attrs[IPV8_ATTR_IFINDEX]);
+
+	return ipv8_addr_del(rn, la, (u8)prefix, (int)ifindex);
+}
+
+static int ipv8_nl_addr_list(struct sk_buff *skb, struct netlink_callback *cb)
+{
+	struct ipv8_ifaddr addr = { };
+	unsigned int idx = cb->args[0];
+	void *hdr;
+
+	while (!ipv8_addr_get_at(idx, &addr)) {
+		hdr = genlmsg_put(skb, NETLINK_CB(cb->skb).portid,
+				  cb->nlh->nlmsg_seq, &ipv8_genl_family,
+				  NLM_F_MULTI, IPV8_CMD_ADDR_LIST);
+		if (!hdr)
+			break;
+
+		if (nla_put_be32(skb, IPV8_ATTR_RN, addr.rn) ||
+		    nla_put_be32(skb, IPV8_ATTR_LA, addr.la) ||
+		    nla_put_u32(skb, IPV8_ATTR_PREFIX, addr.prefix_len) ||
+		    nla_put_u32(skb, IPV8_ATTR_IFINDEX, (u32)addr.ifindex) ||
+		    nla_put_u32(skb, IPV8_ATTR_FLAGS, addr.flags)) {
+			genlmsg_cancel(skb, hdr);
+			break;
+		}
+
+		genlmsg_end(skb, hdr);
+		idx++;
+	}
+
+	cb->args[0] = idx;
+
+	return skb->len;
+}
+
 static const struct genl_ops ipv8_ops[] = {
 	{
 		.cmd = IPV8_CMD_ROUTE_ADD,
@@ -305,6 +379,17 @@ static const struct genl_ops ipv8_ops[] = {
 	}, {
 		.cmd = IPV8_CMD_NEIGH_LIST,
 		.dumpit = ipv8_nl_neigh_list,
+	}, {
+		.cmd = IPV8_CMD_ADDR_ADD,
+		.flags = GENL_ADMIN_PERM,
+		.doit = ipv8_nl_addr_add,
+	}, {
+		.cmd = IPV8_CMD_ADDR_DEL,
+		.flags = GENL_ADMIN_PERM,
+		.doit = ipv8_nl_addr_del,
+	}, {
+		.cmd = IPV8_CMD_ADDR_LIST,
+		.dumpit = ipv8_nl_addr_list,
 	},
 };
 

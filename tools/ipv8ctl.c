@@ -22,6 +22,9 @@ static void usage(void)
 	fprintf(stderr,
 		"usage:\n"
 		"  ipv8ctl addr parse <RN-LA[/len]>\n"
+		"  ipv8ctl addr add <RN-LA[/len]> [dev <ifname>]\n"
+		"  ipv8ctl addr del <RN-LA[/len]> [dev <ifname>]\n"
+		"  ipv8ctl addr list\n"
 		"  ipv8ctl route add <RN-LA[/len]> [dev <ifname>] [mode native|vrf]\n"
 		"                  [via4 <ipv4>]\n"
 		"  ipv8ctl route del <RN-LA[/len]>\n"
@@ -756,6 +759,173 @@ static int cmd_neigh_list(int fd, uint16_t fam)
 	}
 }
 
+/* --- Local interface address subcommands ------------------------------- */
+
+/* Parse "<RN-LA[/len>] [dev <ifname>]" into rn/la/prefix_len/ifindex. */
+static int addr_parse_args(int argc, char **argv, struct ipv8_parsed *p,
+			   uint32_t *ifindex)
+{
+	int i;
+
+	if (argc < 1 || !ipv8_prefix_parse(argv[0], p)) {
+		fprintf(stderr, "ipv8ctl: invalid locator '%s'\n",
+			argc > 0 ? argv[0] : "");
+		return -1;
+	}
+	*ifindex = 0;
+	for (i = 1; i < argc; i++) {
+		if (strcmp(argv[i], "dev") || i + 1 >= argc) {
+			fprintf(stderr, "ipv8ctl: unexpected argument '%s'\n",
+				argv[i]);
+			return -1;
+		}
+		*ifindex = if_nametoindex(argv[++i]);
+		if (!*ifindex) {
+			fprintf(stderr, "ipv8ctl: unknown device '%s'\n",
+				argv[i]);
+			return -1;
+		}
+	}
+	return 0;
+}
+
+static int cmd_addr_add(int fd, uint16_t fam, int argc, char **argv)
+{
+	char buf[NL_BUF];
+	struct nlmsghdr *n;
+	struct ipv8_parsed p;
+	uint32_t ifindex;
+
+	if (addr_parse_args(argc, argv, &p, &ifindex))
+		return -1;
+
+	n = msg_init(buf, fam, IPV8_CMD_ADDR_ADD);
+	n->nlmsg_flags |= NLM_F_ACK;
+	add_be32(n, IPV8_ATTR_RN, p.rn);
+	add_be32(n, IPV8_ATTR_LA, p.la);
+	add_u32(n, IPV8_ATTR_PREFIX, p.has_prefix ? p.prefix_len : 32u);
+	add_u32(n, IPV8_ATTR_IFINDEX, ifindex);
+	if (nl_send(fd, n))
+		return -1;
+	if (nl_recv(fd, n->nlmsg_seq, buf, sizeof(buf)) < 0)
+		return -1;
+	printf("addr add %s", argv[0]);
+	if (ifindex)
+		printf(" dev %u", ifindex);
+	printf(": ok\n");
+	return 0;
+}
+
+static int cmd_addr_del(int fd, uint16_t fam, int argc, char **argv)
+{
+	char buf[NL_BUF];
+	struct nlmsghdr *n;
+	struct ipv8_parsed p;
+	uint32_t ifindex;
+
+	if (addr_parse_args(argc, argv, &p, &ifindex))
+		return -1;
+
+	n = msg_init(buf, fam, IPV8_CMD_ADDR_DEL);
+	n->nlmsg_flags |= NLM_F_ACK;
+	add_be32(n, IPV8_ATTR_RN, p.rn);
+	add_be32(n, IPV8_ATTR_LA, p.la);
+	add_u32(n, IPV8_ATTR_PREFIX, p.has_prefix ? p.prefix_len : 32u);
+	add_u32(n, IPV8_ATTR_IFINDEX, ifindex);
+	if (nl_send(fd, n))
+		return -1;
+	if (nl_recv(fd, n->nlmsg_seq, buf, sizeof(buf)) < 0)
+		return -1;
+	printf("addr del %s", argv[0]);
+	if (ifindex)
+		printf(" dev %u", ifindex);
+	printf(": ok\n");
+	return 0;
+}
+
+struct addr_row {
+	uint32_t rn;
+	uint32_t la;
+	uint32_t prefix_len;
+	uint32_t ifindex;
+	uint32_t flags;
+};
+
+static void addr_attr_cb(uint16_t type, const void *data, size_t len,
+			 void *ctx)
+{
+	struct addr_row *r = ctx;
+	uint32_t v;
+
+	if (len < sizeof(v))
+		return;
+	memcpy(&v, data, sizeof(v));
+	switch (type) {
+	case IPV8_ATTR_RN:
+		r->rn = ntohl(v);
+		break;
+	case IPV8_ATTR_LA:
+		r->la = ntohl(v);
+		break;
+	case IPV8_ATTR_PREFIX:
+		r->prefix_len = v;
+		break;
+	case IPV8_ATTR_IFINDEX:
+		r->ifindex = v;
+		break;
+	case IPV8_ATTR_FLAGS:
+		r->flags = v;
+		break;
+	default:
+		break;
+	}
+}
+
+static int cmd_addr_list(int fd, uint16_t fam)
+{
+	char buf[NL_BUF];
+	struct nlmsghdr *n = msg_init(buf, fam, IPV8_CMD_ADDR_LIST);
+	struct nlmsghdr *h;
+	unsigned int rlen;
+	ssize_t r;
+
+	n->nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
+	if (nl_send(fd, n))
+		return -1;
+
+	for (;;) {
+		r = recv(fd, buf, sizeof(buf), 0);
+		if (r < 0) {
+			fprintf(stderr, "ipv8ctl: recv: %s\n", strerror(errno));
+			return -1;
+		}
+		rlen = (unsigned int)r;
+		for (h = (struct nlmsghdr *)buf; NLMSG_OK(h, rlen);
+		     h = NLMSG_NEXT(h, rlen)) {
+			struct addr_row row;
+			char loc_str[64];
+
+			if (h->nlmsg_type == NLMSG_DONE)
+				return 0;
+			if (h->nlmsg_type == NLMSG_ERROR) {
+				fprintf(stderr, "ipv8ctl: addr list failed\n");
+				return -1;
+			}
+			memset(&row, 0, sizeof(row));
+			nl_for_each_attr((const char *)h, h->nlmsg_len,
+					 addr_attr_cb, &row);
+			ipv8_prefix_format(loc_str, sizeof(loc_str), row.rn,
+					   row.la, row.prefix_len);
+			printf("%s", loc_str);
+			if (row.ifindex != 0)
+				printf(" dev %u", row.ifindex);
+			if (row.flags != 0)
+				printf(" flags 0x%x", row.flags);
+			printf("\n");
+		}
+	}
+}
+
 int main(int argc, char **argv)
 {
 	int fd, fam, rc;
@@ -766,6 +936,19 @@ int main(int argc, char **argv)
 	}
 	if (!strcmp(argv[1], "addr") && argc >= 3 && !strcmp(argv[2], "parse"))
 		return cmd_addr_parse(argc - 3, argv + 3) ? 1 : 0;
+	if (!strcmp(argv[1], "addr") && argc >= 3 && !strcmp(argv[2], "list")) {
+		fd = nl_open();
+		if (fd < 0)
+			return 1;
+		fam = genl_family_id(fd);
+		if (fam < 0) {
+			close(fd);
+			return 1;
+		}
+		rc = cmd_addr_list(fd, (uint16_t)fam);
+		close(fd);
+		return rc ? 1 : 0;
+	}
 
 	fd = nl_open();
 	if (fd < 0)
@@ -790,6 +973,10 @@ int main(int argc, char **argv)
 		rc = cmd_neigh_get(fd, (uint16_t)fam, argc - 3, argv + 3);
 	else if (!strcmp(argv[1], "neigh") && argc >= 3 && !strcmp(argv[2], "list"))
 		rc = cmd_neigh_list(fd, (uint16_t)fam);
+	else if (!strcmp(argv[1], "addr") && argc >= 4 && !strcmp(argv[2], "add"))
+		rc = cmd_addr_add(fd, (uint16_t)fam, argc - 3, argv + 3);
+	else if (!strcmp(argv[1], "addr") && argc >= 4 && !strcmp(argv[2], "del"))
+		rc = cmd_addr_del(fd, (uint16_t)fam, argc - 3, argv + 3);
 	else if (!strcmp(argv[1], "stats") && argc == 2)
 		rc = cmd_stats(fd, (uint16_t)fam);
 	else {

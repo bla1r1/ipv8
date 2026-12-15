@@ -21,6 +21,12 @@
 #define IPV8_NEIGH_FLAG_PERMANENT	0x1u
 #define IPV8_NEIGH_FLAG_LLADDR_SET	0x2u
 
+/* Local interface address flags. */
+#define IPV8_IFADDR_FLAG_FAVORABLE	0x1u
+#define IPV8_IFADDR_FLAG_DEPRECATED	0x2u
+#define IPV8_IFADDR_FLAG_NOPATH		0x4u
+#define IPV8_IFADDR_FLAG_ANYCAST	0x8u
+
 /*
  * Statistics reply attributes.  Numbered above the uapi IPV8_ATTR_* range so
  * they never collide with the published attribute IDs.
@@ -62,6 +68,17 @@ struct ipv8_neigh {
 	u8 lladdr[ETH_ALEN];		/* link-layer (MAC) address */
 };
 
+/* Local interface address: (rn, la/prefix_len) owned by @ifindex. */
+struct ipv8_ifaddr {
+	struct list_head list;		/* RCU-protected address chain */
+	struct rcu_head rcu;
+	__be32 rn;			/* exact-match route number */
+	__be32 la;			/* local address (IPv4 form) */
+	u8 prefix_len;			/* 0..32 bits of LA matched */
+	int ifindex;			/* owning interface, 0 = any */
+	u32 flags;			/* IPV8_IFADDR_FLAG_* */
+};
+
 struct ipv8_stats {
 	atomic64_t rx_packets;
 	atomic64_t rx_bytes;
@@ -98,6 +115,17 @@ int ipv8_neigh_get_one(__be32 rn, __be32 la, int oif,
 int ipv8_neigh_get_at(unsigned int index, struct ipv8_neigh *out);
 void ipv8_neigh_flush(void);
 unsigned int ipv8_neigh_count(void);
+
+/* kernel/ipv8_addr.c */
+int ipv8_addr_init(void);
+void ipv8_addr_exit(void);
+int ipv8_addr_add(__be32 rn, __be32 la, u8 prefix_len, int ifindex,
+		  u32 flags);
+int ipv8_addr_del(__be32 rn, __be32 la, u8 prefix_len, int ifindex);
+bool ipv8_addr_is_local(__be32 rn, __be32 la, int ifindex);
+int ipv8_addr_get_at(unsigned int index, struct ipv8_ifaddr *out);
+void ipv8_addr_flush(void);
+unsigned int ipv8_addr_count(void);
 
 /* kernel/ipv8_dev.c */
 int ipv8_dev_init(void);

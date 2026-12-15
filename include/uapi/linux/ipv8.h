@@ -75,6 +75,7 @@ enum {
 	IPV8_CMD_STAT_GET,
 	IPV8_CMD_ROUTE_LIST,	/* dumpit: dump the whole FIB */
 	IPV8_CMD_NEIGH_LIST,	/* dumpit: dump the neighbor cache */
+	IPV8_CMD_ADDR_LIST,	/* dumpit: dump local interface addresses */
 	__IPV8_CMD_MAX
 };
 
