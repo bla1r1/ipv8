@@ -2,6 +2,7 @@
 /* ipv8ctl - userspace control tool for the IPv8 kernel module. */
 #include "ipv8_core.h"
 
+#include <arpa/inet.h>
 #include <errno.h>
 #include <net/if.h>
 #include <stdio.h>
@@ -24,6 +25,7 @@ static void usage(void)
 		"  ipv8ctl route add <RN-LA[/len]> [dev <ifname>] [mode native|vrf]\n"
 		"                  [via4 <ipv4>]\n"
 		"  ipv8ctl route del <RN-LA[/len]>\n"
+		"  ipv8ctl route list\n"
 		"  ipv8ctl stats\n");
 }
 
@@ -388,6 +390,97 @@ static int cmd_stats(int fd, uint16_t fam)
 	return 0;
 }
 
+struct route_row {
+	uint32_t rn;
+	uint32_t la;
+	uint32_t prefix_len;
+	uint32_t fwd_mode;
+	uint32_t ifindex;
+	uint32_t tunnel_v4;
+};
+
+static void route_attr_cb(uint16_t type, const void *data, size_t len, void *ctx)
+{
+	struct route_row *r = ctx;
+	uint32_t v;
+
+	if (len < sizeof(v))
+		return;
+	memcpy(&v, data, sizeof(v));
+	switch (type) {
+	case IPV8_ATTR_RN:
+		r->rn = ntohl(v);
+		break;
+	case IPV8_ATTR_LA:
+		r->la = ntohl(v);
+		break;
+	case IPV8_ATTR_PREFIX:
+		r->prefix_len = v;
+		break;
+	case IPV8_ATTR_FWD_MODE:
+		r->fwd_mode = v;
+		break;
+	case IPV8_ATTR_IFINDEX:
+		r->ifindex = v;
+		break;
+	case IPV8_ATTR_TUNNEL_V4:
+		r->tunnel_v4 = v;
+		break;
+	default:
+		break;
+	}
+}
+
+static int cmd_route_list(int fd, uint16_t fam)
+{
+	char buf[NL_BUF];
+	struct nlmsghdr *n = msg_init(buf, fam, IPV8_CMD_ROUTE_LIST);
+	struct nlmsghdr *h;
+	unsigned int rlen;
+	ssize_t r;
+
+	n->nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
+	if (nl_send(fd, n))
+		return -1;
+
+	for (;;) {
+		r = recv(fd, buf, sizeof(buf), 0);
+		if (r < 0) {
+			fprintf(stderr, "ipv8ctl: recv: %s\n", strerror(errno));
+			return -1;
+		}
+		rlen = (unsigned int)r;
+		for (h = (struct nlmsghdr *)buf; NLMSG_OK(h, rlen);
+		     h = NLMSG_NEXT(h, rlen)) {
+			struct route_row row;
+			char loc_str[64], v4buf[INET_ADDRSTRLEN];
+
+			if (h->nlmsg_type == NLMSG_DONE)
+				return 0;
+			if (h->nlmsg_type == NLMSG_ERROR) {
+				fprintf(stderr, "ipv8ctl: route list failed\n");
+				return -1;
+			}
+			memset(&row, 0, sizeof(row));
+			nl_for_each_attr((const char *)h, h->nlmsg_len,
+					 route_attr_cb, &row);
+			ipv8_prefix_format(loc_str, sizeof(loc_str),
+					   row.rn, row.la,
+					   (uint8_t)row.prefix_len);
+			printf("%s mode %s", loc_str,
+			       row.fwd_mode == IPV8_FWD_VRF ? "vrf" : "native");
+			if (row.tunnel_v4 != 0) {
+				inet_ntop(AF_INET, &row.tunnel_v4, v4buf,
+					  sizeof(v4buf));
+				printf(" via4 %s", v4buf);
+			}
+			if (row.ifindex != 0)
+				printf(" oif %u", row.ifindex);
+			printf("\n");
+		}
+	}
+}
+
 int main(int argc, char **argv)
 {
 	int fd, fam, rc;
@@ -412,6 +505,8 @@ int main(int argc, char **argv)
 		rc = cmd_route_add(fd, (uint16_t)fam, argc - 3, argv + 3);
 	else if (!strcmp(argv[1], "route") && argc >= 3 && !strcmp(argv[2], "del"))
 		rc = cmd_route_del(fd, (uint16_t)fam, argc - 3, argv + 3);
+	else if (!strcmp(argv[1], "route") && argc == 3 && !strcmp(argv[2], "list"))
+		rc = cmd_route_list(fd, (uint16_t)fam);
 	else if (!strcmp(argv[1], "stats") && argc == 2)
 		rc = cmd_stats(fd, (uint16_t)fam);
 	else {

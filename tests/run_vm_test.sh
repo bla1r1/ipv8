@@ -63,6 +63,12 @@ ip link show ipv80 || { echo "=== VM_TEST_FAIL: ipv80 missing ==="; poweroff -f;
 echo "=== Adding 8-in-4 tunnel route ==="
 ipv8ctl route add 64512-10.0.0.0/24 via4 127.0.0.1 mode native || { echo "=== VM_TEST_FAIL: route add ==="; poweroff -f; }
 
+echo "=== Listing routes via Generic Netlink dump ==="
+ROUTES="$(ipv8ctl route list)"
+echo "$ROUTES"
+echo "$ROUTES" | grep -q "64512-10.0.0.0/24" || { echo "=== VM_TEST_FAIL: route list missing locator ==="; poweroff -f; }
+echo "$ROUTES" | grep -q "127.0.0.1" || { echo "=== VM_TEST_FAIL: route list missing tunnel v4 ==="; poweroff -f; }
+
 echo "=== Injecting live IPv8 packets ==="
 test_vm_packets || { echo "=== VM_TEST_FAIL: packets ==="; poweroff -f; }
 sleep 1
