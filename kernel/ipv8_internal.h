@@ -148,6 +148,13 @@ int ipv8_tunnel_init(void);
 void ipv8_tunnel_exit(void);
 int ipv8_tunnel_xmit(struct net *net, struct sk_buff *skb, __be32 dst_v4);
 
+/* kernel/ipv8_icmp.c */
+void ipv8_icmp_send_error(struct net *net, struct sk_buff *orig_skb,
+			  const struct ipv8hdr *orig_iph, unsigned int orig_hlen,
+			  u8 type, u8 code);
+int ipv8_icmp_rcv(struct net *net, struct sk_buff *skb,
+		  const struct ipv8hdr *iph, unsigned int hlen);
+
 /* kernel/ipv8_sock.c */
 int ipv8_sock_init(void);
 void ipv8_sock_exit(void);

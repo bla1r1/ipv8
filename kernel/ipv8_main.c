@@ -5,6 +5,7 @@
 #include <linux/skbuff.h>
 #include <linux/netdevice.h>
 #include <linux/ip.h>
+#include <linux/icmp.h>
 #include <net/ip.h>
 #include <linux/if_ether.h>
 #include <uapi/linux/ipv8.h>
@@ -182,13 +183,24 @@ int ipv8_rcv_skb(struct sk_buff *skb)
 			  skb, iph, hlen) == 0)
 		return NET_RX_SUCCESS;
 
-	if (unlikely(iph->ttl <= 1))
+	if (ipv8_icmp_rcv(skb->dev ? dev_net(skb->dev) : &init_net, skb, iph,
+			  hlen) == 0)
+		return NET_RX_SUCCESS;
+
+	if (unlikely(iph->ttl <= 1)) {
+		ipv8_icmp_send_error(skb->dev ? dev_net(skb->dev) : &init_net,
+				     skb, iph, hlen, ICMP_TIME_EXCEEDED,
+				     ICMP_EXC_TTL);
 		goto drop;
+	}
 
 	rcu_read_lock();
 	rt = ipv8_fib_lookup(iph->daddr_rn, iph->daddr_la);
 	if (!rt) {
 		rcu_read_unlock();
+		ipv8_icmp_send_error(skb->dev ? dev_net(skb->dev) : &init_net,
+				     skb, iph, hlen, ICMP_DEST_UNREACH,
+				     ICMP_NET_UNREACH);
 		goto drop;
 	}
 	fwd_mode = rt->fwd_mode;

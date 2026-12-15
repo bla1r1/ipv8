@@ -54,13 +54,76 @@ static size_t build_ipv8(uint8_t *out, uint32_t srn, uint32_t sla,
 	return sizeof(hdr) + plen;
 }
 
+/* Build an ICMPv8 echo request (type 8) with a valid ICMP checksum. */
+static size_t build_echo(uint8_t *out, uint16_t id, uint16_t seq,
+			 const char *text)
+{
+	uint8_t buf[64];
+	size_t plen = strlen(text);
+	uint16_t ic;
+
+	if (plen > sizeof(buf) - 8)
+		return 0;
+
+	memset(buf, 0, 8);
+	buf[0] = 8;		/* ICMP_ECHO */
+	buf[1] = 0;		/* code */
+	buf[4] = (uint8_t)(id >> 8);
+	buf[5] = (uint8_t)id;
+	buf[6] = (uint8_t)(seq >> 8);
+	buf[7] = (uint8_t)seq;
+	memcpy(buf + 8, text, plen);
+
+	ic = htons(csum16(buf, 8 + plen));
+	memcpy(buf + 2, &ic, 2);
+
+	memcpy(out, buf, 8 + plen);
+	return 8 + plen;
+}
+
+/* Send @pkt as a native ETH_P_IPV8 frame on the loopback interface. */
+static int send_eth_ipv8(const uint8_t *pkt, size_t len)
+{
+	uint8_t eth[512];
+	struct sockaddr_ll sll;
+	int fd;
+
+	if (14 + len > sizeof(eth))
+		return -1;
+
+	memset(eth, 0, 14);
+	eth[12] = (uint8_t)(ETH_P_IPV8 >> 8);
+	eth[13] = (uint8_t)(ETH_P_IPV8 & 0xff);
+	memcpy(eth + 14, pkt, len);
+
+	fd = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_IPV8));
+	if (fd < 0) {
+		perror("socket(AF_PACKET, ETH_P_IPV8)");
+		return -1;
+	}
+	memset(&sll, 0, sizeof(sll));
+	sll.sll_family = AF_PACKET;
+	sll.sll_protocol = htons(ETH_P_IPV8);
+	sll.sll_ifindex = (int)if_nametoindex("lo");
+	if (bind(fd, (struct sockaddr *)&sll, sizeof(sll)) < 0) {
+		perror("bind(lo)");
+		close(fd);
+		return -1;
+	}
+	if (send(fd, eth, 14 + len, 0) < 0) {
+		perror("send(ETH_P_IPV8)");
+		close(fd);
+		return -1;
+	}
+	close(fd);
+	return 0;
+}
+
 int main(void)
 {
 	uint8_t pkt[256];
-	uint8_t eth[256];
 	uint8_t icmp[16];
 	struct sockaddr_in sin;
-	struct sockaddr_ll sll;
 	size_t len;
 	int fd;
 	int rx_fd;
@@ -101,32 +164,10 @@ int main(void)
 	/* Test B: Native ETH_P_IPV8 (0x8080) -> FIB match -> 8-in-4 encap -> decap */
 	len = build_ipv8(pkt, 64512u, 0x0a000002u, 64512u, 0x0a000001u,
 			 17, 2, "hello-ipv8", 10);
-	memset(eth, 0, 14);
-	eth[12] = (uint8_t)(ETH_P_IPV8 >> 8);
-	eth[13] = (uint8_t)(ETH_P_IPV8 & 0xff);
-	memcpy(eth + 14, pkt, len);
-
-	fd = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_IPV8));
-	if (fd < 0) {
-		perror("socket(AF_PACKET, ETH_P_IPV8)");
+	if (send_eth_ipv8(pkt, len) < 0)
 		return 1;
-	}
-	memset(&sll, 0, sizeof(sll));
-	sll.sll_family = AF_PACKET;
-	sll.sll_protocol = htons(ETH_P_IPV8);
-	sll.sll_ifindex = (int)if_nametoindex("lo");
-	if (bind(fd, (struct sockaddr *)&sll, sizeof(sll)) < 0) {
-		perror("bind(lo)");
-		close(fd);
-		return 1;
-	}
-	if (send(fd, eth, 14 + len, 0) < 0) {
-		perror("send(ETH_P_IPV8)");
-		close(fd);
-		return 1;
-	}
-	close(fd);
-	printf("Test B sent (%zu bytes ETH_P_IPV8 -> 8-in-4 tunnel)\n", 14 + len);
+	printf("Test B sent (%zu bytes ETH_P_IPV8 -> 8-in-4 tunnel)\n",
+	       14 + len);
 
 	/* Test C: AF_INET8 SOCK_DGRAM send/recv over the 8-in-4 tunnel */
 	{
@@ -227,5 +268,30 @@ int main(void)
 		close(tx_fd);
 	}
 	printf("Test C passed (AF_INET8 SOCK_DGRAM via 8-in-4 tunnel)\n");
+
+	/*
+	 * Test D: ICMPv8.  D1 is an echo request to a locally configured IPv8
+	 * address (answered with an echo reply routed back over the 8-in-4
+	 * tunnel); D2 has ttl=1 so the RX path answers with ICMP_TIME_EXCEEDED.
+	 */
+	len = build_echo(icmp, 0x1337, 1, "icmpv8-echo");
+	if (!len)
+		return 1;
+	len = build_ipv8(pkt, 64512u, 0x0a000002u, 64512u, 0x0a000001u,
+			 IPPROTO_ICMP, 64, icmp, len);
+	if (send_eth_ipv8(pkt, len) < 0)
+		return 1;
+	printf("Test D1 sent (%zu bytes ICMPv8 echo request -> local addr)\n",
+	       len);
+
+	len = build_echo(icmp, 0x1338, 2, "icmpv8-ttl");
+	if (!len)
+		return 1;
+	len = build_ipv8(pkt, 64512u, 0x0a000002u, 64512u, 0x0a000001u,
+			 IPPROTO_ICMP, 1, icmp, len);
+	if (send_eth_ipv8(pkt, len) < 0)
+		return 1;
+	printf("Test D2 sent (%zu bytes ICMPv8 echo request with ttl=1)\n", len);
+
 	return 0;
 }

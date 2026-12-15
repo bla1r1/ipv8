@@ -79,6 +79,18 @@ echo "=== Injecting live IPv8 packets ==="
 test_vm_packets || { echo "=== VM_TEST_FAIL: packets ==="; poweroff -f; }
 sleep 1
 
+echo "=== Adding local IPv8 address for ICMPv8 echo ==="
+ipv8ctl addr add 64512-10.0.0.1/32 dev ipv80 || { echo "=== VM_TEST_FAIL: icmp addr add ==="; poweroff -f; }
+ADDRS="$(ipv8ctl addr list)"
+echo "$ADDRS"
+echo "$ADDRS" | grep -q "64512-10.0.0.1/32 dev" || { echo "=== VM_TEST_FAIL: icmp addr list ==="; poweroff -f; }
+
+echo "=== Injecting ICMPv8 echo + ttl=1 packets ==="
+test_vm_packets || { echo "=== VM_TEST_FAIL: icmp packets ==="; poweroff -f; }
+sleep 1
+
+ipv8ctl addr del 64512-10.0.0.1/32 dev ipv80 || { echo "=== VM_TEST_FAIL: icmp addr del ==="; poweroff -f; }
+
 echo "=== Managing the IPv8 neighbor cache ==="
 ipv8ctl neigh add 64512-10.0.0.1 lladdr 02:11:22:33:44:55 dev ipv80 || { echo "=== VM_TEST_FAIL: neigh add ==="; poweroff -f; }
 
