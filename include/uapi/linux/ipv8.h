@@ -42,7 +42,15 @@
 #define IPV8_VERSION		8
 #define IPV8_MIN_IHL		7
 #define IPV8_MIN_HDR_LEN	28
-#define AF_INET8		46
+/*
+ * Socket family number for AF_INET8.
+ *
+ * Stock Linux 7.3.8 has AF_MAX == 46, so sock_register(46) would fail with
+ * -ENOBUFS.  Slot 19 was AF_ECONET, which was retired from the tree long ago
+ * and is unused in 7.3.8, so we reuse it.  This keeps the module loadable
+ * out-of-tree on Linux <= 7.3 without patching AF_MAX.
+ */
+#define AF_INET8		19
 #define IPV8_ADDR_LEN		8
 
 /* Forwarding modes */
@@ -98,6 +106,19 @@ enum {
 struct ipv8_addr {
 	__be32	rn;
 	__be32	la;
+};
+
+/*
+ * Socket address for AF_INET8 SOCK_DGRAM sockets.  16 bytes, all multi-byte
+ * fields in network byte order.  A zero rn/la means "any" when binding and
+ * "unspecified" when connecting.
+ */
+struct sockaddr_in8 {
+	__u16		sin8_family;	/* AF_INET8 */
+	__be16		sin8_port;	/* port in network byte order */
+	__be32		sin8_rn;	/* 32-bit route number */
+	__be32		sin8_la;	/* 32-bit local address */
+	__u8		sin8_zero[4];
 };
 
 /*

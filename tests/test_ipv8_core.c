@@ -37,7 +37,8 @@ static void test_layout(void)
 	CHECK(IPV8_MIN_IHL == 7);
 	CHECK(IPV8_VERSION == 8);
 	CHECK(ETH_P_IPV8 == 0x8080);
-	CHECK(AF_INET8 == 46);
+	CHECK(AF_INET8 == 19);
+	CHECK(sizeof(struct sockaddr_in8) == 16);
 	CHECK(IPV8_FWD_NATIVE == 0);
 	CHECK(IPV8_FWD_VRF == 1);
 	CHECK(offsetof(struct ipv8hdr, version_ihl) == 0);
