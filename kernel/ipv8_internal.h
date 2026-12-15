@@ -92,4 +92,10 @@ int ipv8_tunnel_init(void);
 void ipv8_tunnel_exit(void);
 int ipv8_tunnel_xmit(struct net *net, struct sk_buff *skb, __be32 dst_v4);
 
+/* kernel/ipv8_sock.c */
+int ipv8_sock_init(void);
+void ipv8_sock_exit(void);
+int ipv8_sock_rcv(struct net *net, struct sk_buff *skb,
+		  const struct ipv8hdr *iph, unsigned int hlen);
+
 #endif /* _IPV8_INTERNAL_H */

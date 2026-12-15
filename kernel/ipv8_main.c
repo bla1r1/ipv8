@@ -178,6 +178,10 @@ int ipv8_rcv_skb(struct sk_buff *skb)
 		return ipv8_v4_fallback(skb, hlen);
 	}
 
+	if (ipv8_sock_rcv(skb->dev ? dev_net(skb->dev) : &init_net,
+			  skb, iph, hlen) == 0)
+		return NET_RX_SUCCESS;
+
 	if (unlikely(iph->ttl <= 1))
 		goto drop;
 
@@ -277,6 +281,14 @@ static int __init ipv8_init(void)
 		return err;
 	}
 
+	err = ipv8_sock_init();
+	if (err) {
+		ipv8_tunnel_exit();
+		ipv8_dev_exit();
+		ipv8_genl_exit();
+		return err;
+	}
+
 	dev_add_pack(&ipv8_packet_type);
 	pr_info("ipv8: loaded (ETH_P_IPV8 0x%04x, hdr %u bytes)\n",
 		ETH_P_IPV8, (unsigned int)IPV8_MIN_HDR_LEN);
@@ -286,6 +298,7 @@ static int __init ipv8_init(void)
 static void __exit ipv8_exit(void)
 {
 	dev_remove_pack(&ipv8_packet_type);
+	ipv8_sock_exit();
 	ipv8_tunnel_exit();
 	ipv8_dev_exit();
 	ipv8_genl_exit();
