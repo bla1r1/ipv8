@@ -39,7 +39,10 @@ static void ipv8_icmp_xmit(struct net *net, struct sk_buff *nskb,
 	}
 
 	if (oif > 0) {
-		ipv8_dev_xmit_oif(net, nskb, oif, daddr_rn, nexthop_la, false);
+		__be32 nh_rn = (nexthop_la != daddr_la) ?
+			htonl(0xffffffffu) : daddr_rn;
+
+		ipv8_dev_xmit_oif(net, nskb, oif, nh_rn, nexthop_la, false);
 		return;
 	}
 

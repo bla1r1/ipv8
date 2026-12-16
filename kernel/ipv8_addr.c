@@ -153,6 +153,31 @@ bool ipv8_addr_pick_src(const struct net *net, __be32 *rn_out, __be32 *la_out,
 	return have_fallback;
 }
 
+bool ipv8_addr_find_by_la(const struct net *net, __be32 la, int ifindex,
+			  __be32 *rn_out)
+{
+	struct ipv8_ifaddr *addr;
+	bool found = false;
+
+	if (!net || !rn_out)
+		return false;
+
+	list_for_each_entry_rcu(addr, &ipv8_addr_tbl, list) {
+		if (!net_eq(addr->net, net) || addr->la != la)
+			continue;
+		if (ifindex >= 0 && addr->ifindex == ifindex) {
+			*rn_out = addr->rn;
+			return true;
+		}
+		if (!found) {
+			found = true;
+			*rn_out = addr->rn;
+		}
+	}
+
+	return found;
+}
+
 int ipv8_addr_get_at(const struct net *net, unsigned int index,
 		     struct ipv8_ifaddr *out)
 {

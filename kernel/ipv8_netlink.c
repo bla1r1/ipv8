@@ -488,11 +488,48 @@ static const struct genl_ops ipv8_ops[] = {
 	},
 };
 
+static const struct genl_multicast_group ipv8_mcgrps[] = {
+	{ .name = IPV8_MCGRP_EVENTS },
+};
+
+static DEFINE_RATELIMIT_STATE(ipv8_miss_rl, HZ, 10);
+
+void ipv8_nl_notify_rn_miss(struct net *net, __be32 rn, __be32 la)
+{
+	struct sk_buff *msg;
+	void *hdr;
+
+	if (!net || !__ratelimit(&ipv8_miss_rl))
+		return;
+
+	msg = genlmsg_new(NLMSG_DEFAULT_SIZE, GFP_ATOMIC);
+	if (!msg)
+		return;
+
+	hdr = genlmsg_put(msg, 0, 0, &ipv8_genl_family, 0, IPV8_CMD_RN_MISS);
+	if (!hdr) {
+		nlmsg_free(msg);
+		return;
+	}
+
+	if (nla_put_be32(msg, IPV8_ATTR_RN, rn) ||
+	    nla_put_be32(msg, IPV8_ATTR_LA, la)) {
+		genlmsg_cancel(msg, hdr);
+		nlmsg_free(msg);
+		return;
+	}
+
+	genlmsg_end(msg, hdr);
+	genlmsg_multicast_netns(&ipv8_genl_family, net, msg, 0, 0, GFP_ATOMIC);
+}
+
 struct genl_family ipv8_genl_family = {
 	.name		= IPV8_GENL_NAME,
 	.version	= IPV8_GENL_VERSION,
 	.hdrsize	= 0,
 	.maxattr	= IPV8_ATTR_MAX,
+	.mcgrps		= ipv8_mcgrps,
+	.n_mcgrps	= ARRAY_SIZE(ipv8_mcgrps),
 	.netnsok	= true,
 	.module		= THIS_MODULE,
 	.policy		= ipv8_policy,

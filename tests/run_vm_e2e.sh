@@ -295,6 +295,83 @@ wait "$V4_SRV_PID" || fail "v4 fallback server"
 /sbin/ip netns del v4A || fail "netns del v4A"
 /sbin/ip netns del v4B || fail "netns del v4B"
 
+echo "=== 5-node real-world test: clientA <-> ipv8R1 <-> coreV4 <-> ipv8R2 <-> clientB ==="
+/sbin/ip netns add clientA || fail "netns clientA"
+/sbin/ip netns add ipv8R1 || fail "netns ipv8R1"
+/sbin/ip netns add coreV4 || fail "netns coreV4"
+/sbin/ip netns add ipv8R2 || fail "netns ipv8R2"
+/sbin/ip netns add clientB || fail "netns clientB"
+
+/sbin/ip link add cA0 type veth peer name r1A || fail "veth cA0-r1A"
+/sbin/ip link add r1C type veth peer name cR1 || fail "veth r1C-cR1"
+/sbin/ip link add cR2 type veth peer name r2C || fail "veth cR2-r2C"
+/sbin/ip link add r2B type veth peer name cB0 || fail "veth r2B-cB0"
+
+/sbin/ip link set cA0 netns clientA && /sbin/ip link set r1A netns ipv8R1 || fail "move cA-r1"
+/sbin/ip link set r1C netns ipv8R1 && /sbin/ip link set cR1 netns coreV4 || fail "move r1-core"
+/sbin/ip link set cR2 netns coreV4 && /sbin/ip link set r2C netns ipv8R2 || fail "move core-r2"
+/sbin/ip link set r2B netns ipv8R2 && /sbin/ip link set cB0 netns clientB || fail "move r2-cB"
+
+for ns in clientA ipv8R1 coreV4 ipv8R2 clientB; do
+  /sbin/ip netns exec "$ns" /sbin/ip link set lo up || fail "$ns lo"
+done
+/sbin/ip netns exec clientA /sbin/ip link set cA0 up || fail "cA0 up"
+/sbin/ip netns exec ipv8R1 /sbin/ip link set r1A up || fail "r1A up"
+/sbin/ip netns exec ipv8R1 /sbin/ip link set r1C up || fail "r1C up"
+/sbin/ip netns exec coreV4 /sbin/ip link set cR1 up || fail "cR1 up"
+/sbin/ip netns exec coreV4 /sbin/ip link set cR2 up || fail "cR2 up"
+/sbin/ip netns exec ipv8R2 /sbin/ip link set r2C up || fail "r2C up"
+/sbin/ip netns exec ipv8R2 /sbin/ip link set r2B up || fail "r2B up"
+/sbin/ip netns exec clientB /sbin/ip link set cB0 up || fail "cB0 up"
+
+# Pure IPv4 core plumbing (coreV4 has zero IPv8 config)
+/sbin/ip netns exec ipv8R1 /sbin/ip addr replace 192.168.10.1/24 dev r1C || fail "r1C addr"
+/sbin/ip netns exec ipv8R1 /sbin/ip route replace default via 192.168.10.254 || fail "r1 def"
+/sbin/ip netns exec coreV4 /sbin/ip addr replace 192.168.10.254/24 dev cR1 || fail "cR1 addr"
+/sbin/ip netns exec coreV4 /sbin/ip addr replace 192.168.20.254/24 dev cR2 || fail "cR2 addr"
+/sbin/ip netns exec coreV4 /bin/sysctl -w net.ipv4.ip_forward=1 || fail "coreV4 v4 fwd"
+/sbin/ip netns exec ipv8R2 /sbin/ip addr replace 192.168.20.2/24 dev r2C || fail "r2C addr"
+/sbin/ip netns exec ipv8R2 /sbin/ip route replace default via 192.168.20.254 || fail "r2 def"
+
+# IPv8 routers forwarding + 8-over-4 peering across coreV4
+/sbin/ip netns exec ipv8R1 /bin/sysctl -w net.ipv8.ip_forward=1 || fail "ipv8R1 v8 fwd"
+/sbin/ip netns exec ipv8R2 /bin/sysctl -w net.ipv8.ip_forward=1 || fail "ipv8R2 v8 fwd"
+
+# Client <-> Router native ETH_P_IPV8 (no IPv4 on clients, dynamic ARP8)
+/sbin/ip netns exec clientA ipv8ctl addr add 64512-10.0.0.1/24 dev cA0 || fail "cA addr"
+/sbin/ip netns exec ipv8R1 ipv8ctl addr add 64512-10.0.0.254/24 dev r1A || fail "r1A addr"
+/sbin/ip netns exec clientA ipv8ctl route add 0-0.0.0.0/0 gw 10.0.0.254 dev cA0 mode native || fail "cA def"
+/sbin/ip netns exec ipv8R1 ipv8ctl route add 64512-10.0.0.1/32 dev r1A mode native || fail "r1->cA"
+/sbin/ip netns exec ipv8R1 ipv8ctl route add 64513-10.0.0.2/32 via4 192.168.20.2 mode native || fail "r1->r2"
+
+/sbin/ip netns exec clientB ipv8ctl addr add 64513-10.0.0.2/24 dev cB0 || fail "cB addr"
+/sbin/ip netns exec ipv8R2 ipv8ctl addr add 64513-10.0.0.254/24 dev r2B || fail "r2B addr"
+/sbin/ip netns exec clientB ipv8ctl route add 0-0.0.0.0/0 gw 10.0.0.254 dev cB0 mode native || fail "cB def"
+/sbin/ip netns exec ipv8R2 ipv8ctl route add 64513-10.0.0.2/32 dev r2B mode native || fail "r2->cB"
+/sbin/ip netns exec ipv8R2 ipv8ctl route add 64512-10.0.0.1/32 via4 192.168.10.1 mode native || fail "r2->r1"
+
+# Verify UDP and TCP across (clientA -> ipv8R1 -> coreV4 -> ipv8R2 -> clientB)
+/sbin/ip netns exec clientB test_vm_e2e server 64513 10.0.0.2 7001 &
+P5_UDP=$!
+sleep 1
+/sbin/ip netns exec clientA test_vm_e2e client 64512 10.0.0.1 64513 10.0.0.2 7001 || fail "5node udp client"
+wait "$P5_UDP" || fail "5node udp server"
+
+/sbin/ip netns exec clientB test_vm_e2e tcp-server 64513 10.0.0.2 7002 &
+P5_TCP=$!
+sleep 1
+/sbin/ip netns exec clientA test_vm_e2e tcp-client 64512 10.0.0.1 64513 10.0.0.2 7002 || fail "5node tcp client"
+wait "$P5_TCP" || fail "5node tcp server"
+
+R1_FWD="$(/sbin/ip netns exec ipv8R1 ipv8ctl stats | awk '$1 == "fwd_packets:" { print $2 }')"
+R2_FWD="$(/sbin/ip netns exec ipv8R2 ipv8ctl stats | awk '$1 == "fwd_packets:" { print $2 }')"
+echo "5-node forwarding: ipv8R1 fwd_packets=$R1_FWD, ipv8R2 fwd_packets=$R2_FWD"
+[ "${R1_FWD:-0}" -ge 4 ] && [ "${R2_FWD:-0}" -ge 4 ] || fail "5node fwd_packets"
+
+for ns in clientA ipv8R1 coreV4 ipv8R2 clientB; do
+  /sbin/ip netns del "$ns" || fail "netns del $ns"
+done
+
 echo "=== Unloading ipv8.ko ==="
 rmmod ipv8 || fail "rmmod ipv8"
 

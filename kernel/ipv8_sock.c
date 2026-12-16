@@ -117,8 +117,13 @@ int ipv8_sock_xmit_finish(struct net *net, struct sk_buff *skb, __be32 drn,
 		ipv8_vrf_forward(skb, drn, oif);
 		return 0;
 	}
-	if (oif > 0)
-		return ipv8_dev_xmit_oif(net, skb, oif, drn, nexthop_la, true);
+	if (oif > 0) {
+		__be32 nh_rn = (nexthop_la != ipv8_inner_ip4(skb)->daddr) ?
+			htonl(0xffffffffu) : drn;
+
+		return ipv8_dev_xmit_oif(net, skb, oif, nh_rn,
+					 nexthop_la, true);
+	}
 
 	skb->dev = ipv8_dev_get(net);
 	if (!skb->dev) {

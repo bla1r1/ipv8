@@ -156,6 +156,8 @@ bool ipv8_addr_is_local(const struct net *net, __be32 rn, __be32 la,
 			int ifindex);
 bool ipv8_addr_pick_src(const struct net *net, __be32 *rn_out, __be32 *la_out,
 			int ifindex);
+bool ipv8_addr_find_by_la(const struct net *net, __be32 la, int ifindex,
+			  __be32 *rn_out);
 int ipv8_addr_get_at(const struct net *net, unsigned int index,
 		     struct ipv8_ifaddr *out);
 void ipv8_addr_flush_net(const struct net *net);
@@ -176,6 +178,7 @@ int ipv8_strip_shim_v4(struct sk_buff *skb);
 /* kernel/ipv8_netlink.c */
 int ipv8_genl_init(void);
 void ipv8_genl_exit(void);
+void ipv8_nl_notify_rn_miss(struct net *net, __be32 rn, __be32 la);
 
 /* kernel/ipv8_main.c */
 int ipv8_rcv_skb(struct sk_buff *skb);

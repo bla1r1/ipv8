@@ -227,7 +227,8 @@ static void ipv8_arp_complete(struct net *net, __be32 rn, __be32 la, int oif,
 	list_for_each_entry_safe(p, tmp, &ipv8_arp_list, list) {
 		if (!net_eq(p->net, net) || p->oif != oif || p->la != la)
 			continue;
-		if (v4_only ? !p->v4_probing : (p->rn != rn))
+		if (v4_only ? !p->v4_probing :
+		    (p->rn != rn && p->rn != htonl(0xffffffffu)))
 			continue;
 		list_del_init(&p->list);
 		found = p;
@@ -239,6 +240,9 @@ static void ipv8_arp_complete(struct net *net, __be32 rn, __be32 la, int oif,
 		return;
 
 	ipv8_neigh_add(net, found ? found->rn : rn, la, oif, flags, lladdr);
+	if (!v4_only && found && found->rn == htonl(0xffffffffu) &&
+	    rn != htonl(0xffffffffu))
+		ipv8_neigh_add(net, rn, la, oif, flags, lladdr);
 
 	if (!found)
 		return;
@@ -321,9 +325,9 @@ static bool ipv8_arp_match_local(struct net *net, int ifindex, __be32 trn,
 
 	/* Broadcast RN 255.255.255.255: match any local RN with LA == tla. */
 	rcu_read_lock();
-	match = ipv8_addr_pick_src(net, out_rn, &tla, ifindex);
+	match = ipv8_addr_find_by_la(net, tla, ifindex, out_rn);
 	rcu_read_unlock();
-	return match && ipv8_addr_is_local(net, *out_rn, tla, -1);
+	return match;
 }
 
 static int ipv8_arp_rcv(struct sk_buff *skb, struct net_device *dev,

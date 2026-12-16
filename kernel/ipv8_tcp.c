@@ -1246,7 +1246,13 @@ int ipv8_tcp_rcv(struct net *net, struct sk_buff *skb,
 	spin_unlock_bh(&ipv8_tcp_lock);
 
 	if (!sk) {
-		if (!th->rst)
+		bool is_local;
+
+		rcu_read_lock();
+		is_local = ipv8_addr_is_local(net, shim->daddr_rn,
+					      ip4->daddr, -1);
+		rcu_read_unlock();
+		if (is_local && !th->rst)
 			ipv8_tcp_send_rst(net, shim->daddr_rn, ip4->daddr,
 					  th->dest, shim->saddr_rn, ip4->saddr,
 					  th->source,

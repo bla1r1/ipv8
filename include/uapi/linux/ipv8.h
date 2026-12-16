@@ -61,6 +61,7 @@
 /* Generic Netlink family name and version */
 #define IPV8_GENL_NAME		"ipv8"
 #define IPV8_GENL_VERSION	1
+#define IPV8_MCGRP_EVENTS	"events"
 
 /* Generic Netlink commands */
 enum {
@@ -77,6 +78,7 @@ enum {
 	IPV8_CMD_ROUTE_LIST,	/* dumpit: dump the whole FIB */
 	IPV8_CMD_NEIGH_LIST,	/* dumpit: dump the neighbor cache */
 	IPV8_CMD_ADDR_LIST,	/* dumpit: dump local interface addresses */
+	IPV8_CMD_RN_MISS,	/* multicast event: RN route miss (DNS8 upcall) */
 	__IPV8_CMD_MAX
 };
 

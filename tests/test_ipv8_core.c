@@ -253,6 +253,14 @@ static void test_route_wildcard(void)
 	CHECK(ipv8_route_prefix_parse("192.0.*.*-10.0.0.0/8", &p) == false);
 	CHECK(ipv8_route_prefix_parse("*.10.0.1-10.0.0.0/8", &p) == false);
 	CHECK(ipv8_prefix_parse("127.10.*.*-10.0.0.0/8", &p) == false);
+
+	/* Legacy 8-octet dotted input (R.R.R.R.n.n.n.n) -> canonical <RN>-<LA>. */
+	CHECK(ipv8_prefix_parse("127.10.60.10.10.0.0.1", &p) == true);
+	CHECK(p.rn == 0x7f0a3c0au && p.la == 0x0a000001u && !p.has_prefix);
+	CHECK(ipv8_addr_format(buf, sizeof(buf), p.rn, p.la) > 0);
+	CHECK(strcmp(buf, "127.10.60.10-10.0.0.1") == 0);
+	CHECK(ipv8_prefix_parse("0.0.252.0.10.20.30.0/24", &p) == true);
+	CHECK(p.rn == 64512u && p.la == 0x0a141e00u && p.prefix_len == 24);
 }
 
 int main(void)

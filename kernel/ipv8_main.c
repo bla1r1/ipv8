@@ -254,7 +254,10 @@ static int ipv8_forward_finish(struct net *net, struct sock *sk,
 	}
 
 	if (oif > 0) {
-		if (ipv8_dev_xmit_oif(net, skb, oif, shim->daddr_rn,
+		__be32 nh_rn = (nexthop_la != ip4->daddr) ?
+			htonl(0xffffffffu) : shim->daddr_rn;
+
+		if (ipv8_dev_xmit_oif(net, skb, oif, nh_rn,
 				      nexthop_la, true) < 0) {
 			atomic64_inc(&ipv8_net_stats(net)->rx_dropped);
 			return NET_RX_DROP;
@@ -399,7 +402,11 @@ int ipv8_rcv_skb(struct sk_buff *skb)
 	rcu_read_lock();
 	rt = ipv8_fib_lookup(net, shim->daddr_rn, ip4->daddr);
 	if (!rt) {
+		__be32 miss_rn = shim->daddr_rn;
+		__be32 miss_la = ip4->daddr;
+
 		rcu_read_unlock();
+		ipv8_nl_notify_rn_miss(net, miss_rn, miss_la);
 		ipv8_icmp_send_error(net, skb, shim, ip4, hlen,
 				     ICMP_DEST_UNREACH, ICMP_NET_UNREACH);
 		goto drop;

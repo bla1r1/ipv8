@@ -207,6 +207,47 @@ static bool parse_rn(const char *s, const char **end, uint32_t *rn,
 	return true;
 }
 
+static bool parse_legacy_8oct(const char *str, struct ipv8_parsed *out)
+{
+	uint32_t oct[8] = { 0 };
+	const char *p = str;
+	int i;
+
+	for (i = 0; i < 8; i++) {
+		const char *e = p;
+
+		while (*e >= '0' && *e <= '9')
+			e++;
+		if (!num(p, e, 255, &oct[i]))
+			return false;
+		p = e;
+		if (i < 7) {
+			if (*p != '.')
+				return false;
+			p++;
+		}
+	}
+	out->rn = (oct[0] << 24) | (oct[1] << 16) | (oct[2] << 8) | oct[3];
+	out->rn_mask = 0xffffffffu;
+	out->la = (oct[4] << 24) | (oct[5] << 16) | (oct[6] << 8) | oct[7];
+	out->has_prefix = false;
+	out->prefix_len = 0;
+	if (*p == '/') {
+		const char *s = ++p, *e2 = s;
+		uint32_t len = 0;
+
+		while (*e2 >= '0' && *e2 <= '9')
+			e2++;
+		if (!num(s, e2, 32, &len) || *e2 != '\0')
+			return false;
+		out->prefix_len = len;
+		out->has_prefix = true;
+	} else if (*p != '\0') {
+		return false;
+	}
+	return true;
+}
+
 static bool parse_prefix_impl(const char *str, struct ipv8_parsed *out,
 			      bool allow_wildcard)
 {
@@ -215,6 +256,8 @@ static bool parse_prefix_impl(const char *str, struct ipv8_parsed *out,
 
 	if (!str || !out)
 		return false;
+	if (!strchr(str, '-') && parse_legacy_8oct(str, out))
+		return true;
 	p = str;
 	if (!parse_rn(p, &e, &rn, &rn_mask, allow_wildcard))
 		return false;

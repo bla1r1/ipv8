@@ -254,7 +254,10 @@ static netdev_tx_t ipv8_xmit(struct sk_buff *skb, struct net_device *dev)
 	}
 
 	if (oif > 0 && oif != dev->ifindex) {
-		if (ipv8_dev_xmit_oif(dev_net(dev), skb, oif, shim->daddr_rn,
+		__be32 nh_rn = (nexthop_la != ip4->daddr) ?
+			htonl(0xffffffffu) : shim->daddr_rn;
+
+		if (ipv8_dev_xmit_oif(dev_net(dev), skb, oif, nh_rn,
 				      nexthop_la, true) < 0) {
 			dev->stats.tx_dropped++;
 			atomic64_inc(&st->rx_dropped);
