@@ -372,6 +372,73 @@ static int run_tcp_client(uint32_t rn, uint32_t la, uint32_t drn, uint32_t dla,
 	return 0;
 }
 
+static int run_v4_server(uint32_t la, uint16_t port)
+{
+	struct sockaddr_in local;
+	char buf[128];
+	ssize_t n;
+	int fd;
+
+	fd = socket(AF_INET, SOCK_DGRAM, 0);
+	if (fd < 0) {
+		perror("socket(AF_INET, SOCK_DGRAM)");
+		return 1;
+	}
+	memset(&local, 0, sizeof(local));
+	local.sin_family = AF_INET;
+	local.sin_port = htons(port);
+	local.sin_addr.s_addr = htonl(la);
+	if (bind(fd, (struct sockaddr *)&local, sizeof(local)) < 0) {
+		perror("v4 bind");
+		close(fd);
+		return 1;
+	}
+	if (set_rcv_timeout(fd) < 0) {
+		perror("v4 SO_RCVTIMEO");
+		close(fd);
+		return 1;
+	}
+	n = recvfrom(fd, buf, sizeof(buf), 0, NULL, NULL);
+	if (n != (ssize_t)E2E_MSG_LEN || memcmp(buf, E2E_MSG, E2E_MSG_LEN) != 0) {
+		fprintf(stderr, "v4-server: bad payload (%zd)\n", n);
+		close(fd);
+		return 1;
+	}
+	printf("v4-server: received %zd bare IPv4 bytes\n", n);
+	close(fd);
+	return 0;
+}
+
+static int run_v8_send(uint32_t rn, uint32_t la, uint32_t drn, uint32_t dla,
+		       uint16_t port)
+{
+	struct sockaddr_in8 local, peer;
+	int fd;
+
+	fd = socket(AF_INET8, SOCK_DGRAM, 0);
+	if (fd < 0) {
+		perror("socket(AF_INET8, SOCK_DGRAM)");
+		return 1;
+	}
+	if (rn || la) {
+		fill_addr(&local, rn, la, 0);
+		if (bind(fd, (struct sockaddr *)&local, sizeof(local)) < 0) {
+			perror("v8-send bind");
+			close(fd);
+			return 1;
+		}
+	}
+	fill_addr(&peer, drn, dla, port);
+	if (sendto(fd, E2E_MSG, E2E_MSG_LEN, 0, (struct sockaddr *)&peer,
+		   sizeof(peer)) < 0) {
+		perror("v8-send sendto");
+		close(fd);
+		return 1;
+	}
+	close(fd);
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	uint32_t rn = 0, la = 0, drn = 0, dla = 0;
@@ -415,11 +482,30 @@ int main(int argc, char **argv)
 				run_client(rn, la, drn, dla, port);
 	}
 
+	if (argc == 4 && !strcmp(argv[1], "v4-server")) {
+		if (!parse_la(argv[2], &la) || !parse_port(argv[3], &port)) {
+			fprintf(stderr, "bad v4-server args\n");
+			return 1;
+		}
+		return run_v4_server(la, port);
+	}
+
+	if (argc == 7 && !strcmp(argv[1], "v8-send")) {
+		if (!parse_u32(argv[2], &rn) || !parse_la(argv[3], &la) ||
+		    !parse_u32(argv[4], &drn) || !parse_la(argv[5], &dla) ||
+		    !parse_port(argv[6], &port)) {
+			fprintf(stderr, "bad v8-send args\n");
+			return 1;
+		}
+		return run_v8_send(rn, la, drn, dla, port);
+	}
+
 usage:
 	fprintf(stderr,
 		"usage:\n"
 		"  %s [server|tcp-server] <local_rn> <local_la> <port>\n"
-		"  %s [client|tcp-client] <local_rn> <local_la> <remote_rn> <remote_la> <port>\n",
-		argv[0], argv[0]);
+		"  %s [client|tcp-client|v8-send] <local_rn> <local_la> <remote_rn> <remote_la> <port>\n"
+		"  %s v4-server <local_la> <port>\n",
+		argv[0], argv[0], argv[0]);
 	return 1;
 }

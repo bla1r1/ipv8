@@ -210,8 +210,48 @@ echo "=== Removing native veth routes/neigh ==="
 /sbin/ip netns exec natB ipv8ctl route del 64512-10.0.0.1/32 || fail "nat route del B"
 /sbin/ip netns exec natA ipv8ctl neigh del 64513-10.0.0.2 dev natv0 || fail "nat neigh del A"
 /sbin/ip netns exec natB ipv8ctl neigh del 64512-10.0.0.1 dev natv1 || fail "nat neigh del B"
+
+echo "=== Dynamic ARP8 test (no static neigh entries) ==="
+/sbin/ip netns exec natA ipv8ctl addr add 64512-10.0.0.1/24 dev natv0 || fail "arp8 addr A"
+/sbin/ip netns exec natB ipv8ctl addr add 64513-10.0.0.2/24 dev natv1 || fail "arp8 addr B"
+/sbin/ip netns exec natA ipv8ctl route add 64513-10.0.0.2/32 dev natv0 mode native || fail "arp8 route A"
+/sbin/ip netns exec natB ipv8ctl route add 64512-10.0.0.1/32 dev natv1 mode native || fail "arp8 route B"
+
+/sbin/ip netns exec natB test_vm_e2e server 64513 10.0.0.2 8890 &
+ARP8_SRV_PID=$!
+sleep 1
+/sbin/ip netns exec natA test_vm_e2e client 64512 10.0.0.1 64513 10.0.0.2 8890 || fail "arp8 client"
+wait "$ARP8_SRV_PID" || fail "arp8 server"
+/sbin/ip netns exec natA ipv8ctl neigh list | grep -q "64513-10.0.0.2 lladdr 02:aa:bb:00:00:02" || fail "arp8 neigh A"
+/sbin/ip netns exec natA ipv8ctl route del 64513-10.0.0.2/32 || fail "arp8 route del A"
+/sbin/ip netns exec natB ipv8ctl route del 64512-10.0.0.1/32 || fail "arp8 route del B"
+/sbin/ip netns exec natA ipv8ctl addr del 64512-10.0.0.1/24 dev natv0 || fail "arp8 addr del A"
+/sbin/ip netns exec natB ipv8ctl addr del 64513-10.0.0.2/24 dev natv1 || fail "arp8 addr del B"
+
 /sbin/ip netns del natA || fail "netns del natA"
 /sbin/ip netns del natB || fail "netns del natB"
+
+echo "=== Confirmed IPv4-only neighbor fallback test (§7.4) ==="
+/sbin/ip netns add v4A || fail "netns v4A"
+/sbin/ip netns add v4B || fail "netns v4B"
+/sbin/ip link add v4v0 type veth peer name v4v1 || fail "v4 veth pair"
+/sbin/ip link set v4v0 netns v4A || fail "move v4v0"
+/sbin/ip link set v4v1 netns v4B || fail "move v4v1"
+/sbin/ip netns exec v4A /sbin/ip addr replace 192.168.50.1/24 dev v4v0 || fail "v4A addr"
+/sbin/ip netns exec v4B /sbin/ip addr replace 192.168.50.2/24 dev v4v1 || fail "v4B addr"
+/sbin/ip netns exec v4A /sbin/ip link set v4v0 up || fail "v4A up"
+/sbin/ip netns exec v4B /sbin/ip link set v4v1 up || fail "v4B up"
+/sbin/ip netns exec v4A ipv8ctl addr add 64512-192.168.50.1/24 dev v4v0 || fail "v4A ipv8 addr"
+/sbin/ip netns exec v4A ipv8ctl route add 0-192.168.50.2/32 dev v4v0 mode native || fail "v4A ipv8 route"
+
+/sbin/ip netns exec v4B test_vm_e2e v4-server 192.168.50.2 9999 &
+V4_SRV_PID=$!
+sleep 1
+/sbin/ip netns exec v4A test_vm_e2e v8-send 64512 192.168.50.1 0 192.168.50.2 9999 || fail "v4 fallback send"
+wait "$V4_SRV_PID" || fail "v4 fallback server"
+/sbin/ip netns exec v4A ipv8ctl neigh list | grep -q "0-192.168.50.2 .*flags 0x6" || fail "v4only neigh flag"
+/sbin/ip netns del v4A || fail "netns del v4A"
+/sbin/ip netns del v4B || fail "netns del v4B"
 
 echo "=== Unloading ipv8.ko ==="
 rmmod ipv8 || fail "rmmod ipv8"

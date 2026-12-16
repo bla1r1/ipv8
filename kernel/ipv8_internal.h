@@ -23,6 +23,8 @@
 /* Neighbor cache entry flags. */
 #define IPV8_NEIGH_FLAG_PERMANENT	0x1u
 #define IPV8_NEIGH_FLAG_LLADDR_SET	0x2u
+#define IPV8_NEIGH_FLAG_V4_ONLY		0x4u
+#define IPV8_NEIGH_FLAG_INCOMPLETE	0x8u
 
 /* Local interface address flags. */
 #define IPV8_IFADDR_FLAG_FAVORABLE	0x1u
@@ -134,6 +136,15 @@ void ipv8_neigh_flush_oif(const struct net *net, int oif);
 void ipv8_neigh_flush(void);
 unsigned int ipv8_neigh_count(const struct net *net);
 
+/* kernel/ipv8_arp.c */
+int ipv8_arp_init(void);
+void ipv8_arp_exit(void);
+int ipv8_arp_resolve_xmit(struct net *net, struct net_device *out,
+			  struct sk_buff *skb, __be32 daddr_rn,
+			  __be32 daddr_la);
+void ipv8_arp_flush_net(const struct net *net);
+void ipv8_arp_flush_oif(const struct net *net, int oif);
+
 /* kernel/ipv8_addr.c */
 int ipv8_addr_init(void);
 void ipv8_addr_exit(void);
@@ -160,6 +171,7 @@ struct ipv8_stats *ipv8_net_stats(const struct net *net);
 bool ipv8_net_ip_forward(const struct net *net);
 int ipv8_dev_xmit_oif(struct net *net, struct sk_buff *skb, int oif,
 		      __be32 daddr_rn, __be32 daddr_la, bool scrub);
+int ipv8_strip_shim_v4(struct sk_buff *skb);
 
 /* kernel/ipv8_netlink.c */
 int ipv8_genl_init(void);

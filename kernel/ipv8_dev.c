@@ -6,6 +6,9 @@
 #include <linux/if_arp.h>
 #include <linux/rcupdate.h>
 #include <linux/netdevice.h>
+#include <linux/udp.h>
+#include <linux/tcp.h>
+#include <net/checksum.h>
 #include <net/net_namespace.h>
 #include <net/netns/generic.h>
 #include "ipv8_internal.h"
@@ -22,6 +25,55 @@ static int ipv8_zero;
 static int ipv8_one = 1;
 static unsigned int ipv8_net_id;
 
+int ipv8_strip_shim_v4(struct sk_buff *skb)
+{
+	const struct ipv8_shim *shim;
+	struct iphdr *ip4;
+	unsigned int ip4_len, l4_len;
+
+	if (skb->len < IPV8_MIN_HDR_LEN)
+		return -EINVAL;
+	if (skb_ensure_writable(skb, skb->len))
+		return -ENOMEM;
+
+	shim = ipv8_shim_hdr(skb);
+	ip4 = ipv8_inner_ip4(skb);
+	ip4_len = ip4->ihl * 4;
+	if (skb->len < IPV8_SHIM_LEN + ip4_len)
+		return -EINVAL;
+	l4_len = skb->len - IPV8_SHIM_LEN - ip4_len;
+
+	if ((shim->saddr_rn || shim->daddr_rn) &&
+	    ip4->protocol == IPPROTO_UDP && l4_len >= sizeof(struct udphdr)) {
+		struct udphdr *uh = (struct udphdr *)((u8 *)ip4 + ip4_len);
+
+		if (uh->check) {
+			uh->check = 0;
+			uh->check = csum_tcpudp_magic(ip4->saddr, ip4->daddr,
+						      l4_len, IPPROTO_UDP,
+						      skb_checksum(skb,
+							IPV8_SHIM_LEN + ip4_len,
+							l4_len, 0));
+			if (!uh->check)
+				uh->check = CSUM_MANGLED_0;
+		}
+	} else if ((shim->saddr_rn || shim->daddr_rn) &&
+		   ip4->protocol == IPPROTO_TCP &&
+		   l4_len >= sizeof(struct tcphdr)) {
+		struct tcphdr *th = (struct tcphdr *)((u8 *)ip4 + ip4_len);
+
+		th->check = 0;
+		th->check = csum_tcpudp_magic(ip4->saddr, ip4->daddr,
+					      l4_len, IPPROTO_TCP,
+					      skb_checksum(skb,
+						IPV8_SHIM_LEN + ip4_len,
+						l4_len, 0));
+	}
+
+	skb_pull(skb, IPV8_SHIM_LEN);
+	return 0;
+}
+
 /*
  * Forward @skb out of @oif, stamping the neighbor cache link-layer address into
  * the L2 header when one is known (ARP8-style resolution).  Always consumes
@@ -33,7 +85,8 @@ int ipv8_dev_xmit_oif(struct net *net, struct sk_buff *skb, int oif,
 	struct ipv8_neigh neigh;
 	const u8 *lladdr = NULL;
 	struct net_device *out;
-	bool has_ll = false;
+	bool has_ll = false, v4_only = false;
+	__be16 eth_proto = htons(ETH_P_IPV8);
 	int err;
 
 	if (oif <= 0)
@@ -55,10 +108,16 @@ int ipv8_dev_xmit_oif(struct net *net, struct sk_buff *skb, int oif,
 		if (!ipv8_neigh_get_one(net, daddr_rn, daddr_la, oif, &neigh)) {
 			lladdr = neigh.lladdr;
 			has_ll = true;
+			v4_only = (neigh.flags & IPV8_NEIGH_FLAG_V4_ONLY) != 0;
 		} else {
+			dev_hold(out);
 			rcu_read_unlock();
-			kfree_skb(skb);
-			return -EHOSTUNREACH;
+			if (scrub)
+				skb_scrub_packet(skb, false);
+			err = ipv8_arp_resolve_xmit(net, out, skb, daddr_rn,
+						    daddr_la);
+			dev_put(out);
+			return err;
 		}
 	}
 	dev_hold(out);
@@ -66,17 +125,26 @@ int ipv8_dev_xmit_oif(struct net *net, struct sk_buff *skb, int oif,
 
 	if (scrub)
 		skb_scrub_packet(skb, false);
+	if (v4_only) {
+		err = ipv8_strip_shim_v4(skb);
+		if (err) {
+			dev_put(out);
+			kfree_skb(skb);
+			return err;
+		}
+		eth_proto = htons(ETH_P_IP);
+	}
 	if (has_ll && skb_cow_head(skb, LL_RESERVED_SPACE(out)) < 0) {
 		dev_put(out);
 		kfree_skb(skb);
 		return -ENOMEM;
 	}
 	skb->dev = out;
-	skb->protocol = htons(ETH_P_IPV8);
+	skb->protocol = eth_proto;
 	skb_reset_network_header(skb);
 	if (has_ll)
-		dev_hard_header(skb, out, ETH_P_IPV8, lladdr, out->dev_addr,
-				skb->len);
+		dev_hard_header(skb, out, ntohs(eth_proto), lladdr,
+				out->dev_addr, skb->len);
 	err = dev_queue_xmit(skb);
 	dev_put(out);
 
@@ -285,6 +353,7 @@ static void __net_exit ipv8_dev_net_exit(struct net *net)
 		in->dev = NULL;
 	}
 	ipv8_addr_flush_net(net);
+	ipv8_arp_flush_net(net);
 	ipv8_neigh_flush_net(net);
 	ipv8_fib_flush_net(net);
 }
@@ -304,6 +373,7 @@ static int ipv8_netdev_event(struct notifier_block *nb, unsigned long event,
 
 	if (event == NETDEV_UNREGISTER) {
 		ipv8_fib_flush_oif(net, dev->ifindex);
+		ipv8_arp_flush_oif(net, dev->ifindex);
 		ipv8_neigh_flush_oif(net, dev->ifindex);
 		ipv8_addr_flush_oif(net, dev->ifindex);
 	}

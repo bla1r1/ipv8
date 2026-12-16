@@ -41,7 +41,7 @@ int ipv8_neigh_add(const struct net *net, __be32 rn, __be32 la, int oif,
 	if (oif < 0)
 		return -EINVAL;
 
-	neigh = kzalloc(sizeof(*neigh), GFP_KERNEL);
+	neigh = kzalloc(sizeof(*neigh), GFP_ATOMIC);
 	if (!neigh)
 		return -ENOMEM;
 
@@ -144,8 +144,10 @@ int ipv8_neigh_get_one(const struct net *net, __be32 rn, __be32 la, int oif,
 
 	rcu_read_lock();
 	neigh = ipv8_neigh_lookup(net, rn, la, oif);
-	if (neigh)
+	if (neigh && (neigh->flags & IPV8_NEIGH_FLAG_LLADDR_SET))
 		*out = *neigh;
+	else
+		neigh = NULL;
 	rcu_read_unlock();
 
 	return neigh ? 0 : -ENOENT;
