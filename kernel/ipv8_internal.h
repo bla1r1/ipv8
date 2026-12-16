@@ -247,6 +247,10 @@ int ipv8_tunnel_init(void);
 void ipv8_tunnel_exit(void);
 int ipv8_tunnel_xmit(struct net *net, struct sk_buff *skb, __be32 dst_v4);
 
+/* kernel/ipv8_frag.c */
+struct sk_buff *ipv8_frag_reassemble(const struct net *net, struct sk_buff *skb);
+void ipv8_frag_flush_net(const struct net *net);
+
 /* kernel/ipv8_icmp.c */
 void ipv8_icmp_send_error(struct net *net, struct sk_buff *orig_skb,
 			  const struct ipv8_shim *orig_shim,

@@ -394,6 +394,7 @@ static void __net_exit ipv8_dev_net_exit(struct net *net)
 	}
 	ipv8_addr_flush_net(net);
 	ipv8_arp_flush_net(net);
+	ipv8_frag_flush_net(net);
 	ipv8_neigh_flush_net(net);
 	ipv8_fib_flush_net(net);
 }

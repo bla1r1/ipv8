@@ -5,8 +5,11 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <linux/if_packet.h>
+#include <net/if.h>
 #include <netinet/ip.h>
 #include <netinet/ip_icmp.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -338,6 +341,21 @@ static int run_tcp_client(uint32_t rn, uint32_t la, uint32_t drn, uint32_t dla,
 		close(fd);
 		return 1;
 	}
+	{
+		int one = 1, got_val = 0;
+		socklen_t optlen = sizeof(got_val);
+
+		if (setsockopt(fd, SOL_TCP, TCP_NODELAY, &one, sizeof(one)) < 0 ||
+		    getsockopt(fd, SOL_TCP, TCP_NODELAY, &got_val, &optlen) < 0 ||
+		    got_val != 1 ||
+		    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) < 0 ||
+		    getsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &got_val, &optlen) < 0 ||
+		    got_val != 1) {
+			perror("tcp setsockopt/getsockopt");
+			close(fd);
+			return 1;
+		}
+	}
 
 	fill_addr(&peer, drn, dla, port);
 	if (connect(fd, (struct sockaddr *)&peer, sizeof(peer)) < 0) {
@@ -469,6 +487,168 @@ static int run_v8_frag_send(uint32_t rn, uint32_t la, uint32_t drn,
 	}
 	printf("v8-frag: sent %zu bytes\n", sizeof(big));
 	close(fd);
+	return 0;
+}
+
+static int run_v8_frag_srv(uint32_t rn, uint32_t la, uint16_t port)
+{
+	struct sockaddr_in8 local;
+	char buf[1024];
+	ssize_t n;
+	int fd, i;
+
+	fd = socket(AF_INET8, SOCK_DGRAM, 0);
+	if (fd < 0) {
+		perror("socket(AF_INET8, SOCK_DGRAM)");
+		return 1;
+	}
+	fill_addr(&local, rn, la, port);
+	if (bind(fd, (struct sockaddr *)&local, sizeof(local)) < 0) {
+		perror("v8-frag-srv bind");
+		close(fd);
+		return 1;
+	}
+	if (set_rcv_timeout(fd) < 0) {
+		perror("v8-frag-srv SO_RCVTIMEO");
+		close(fd);
+		return 1;
+	}
+	n = recv(fd, buf, sizeof(buf), 0);
+	if (n != 900) {
+		fprintf(stderr, "v8-frag-srv: expected 900 bytes, got %zd\n", n);
+		close(fd);
+		return 1;
+	}
+	for (i = 0; i < 900; i++) {
+		if (buf[i] != 'A') {
+			fprintf(stderr, "v8-frag-srv: byte %d mismatch\n", i);
+			close(fd);
+			return 1;
+		}
+	}
+	printf("v8-frag-srv: reassembled %zd bytes\n", n);
+	close(fd);
+	return 0;
+}
+
+static uint16_t ip4_csum16(const uint8_t *hdr, size_t len)
+{
+	uint32_t sum = 0;
+	size_t i;
+
+	for (i = 0; i < len; i += 2)
+		sum += ((uint32_t)hdr[i] << 8) | hdr[i + 1];
+	while (sum >> 16)
+		sum = (sum & 0xffffu) + (sum >> 16);
+	return (uint16_t)~sum;
+}
+
+static int run_v8_pmtud_df(const char *ifname, const char *dst_mac_str,
+			   uint32_t srn, uint32_t sla,
+			   uint32_t drn, uint32_t dla, uint16_t exp_mtu)
+{
+	struct sockaddr_ll sll;
+	struct sockaddr_in8 local;
+	struct pollfd pfd;
+	uint8_t pkt[600];
+	uint8_t rbuf[256];
+	uint8_t dmac[6];
+	int rfd, pfd_tx;
+	uint32_t v;
+	uint16_t csum;
+	ssize_t n;
+
+	if (sscanf(dst_mac_str, "%hhx:%hhx:%hhx:%hhx:%hhx:%hhx",
+		   &dmac[0], &dmac[1], &dmac[2],
+		   &dmac[3], &dmac[4], &dmac[5]) != 6) {
+		fprintf(stderr, "bad mac '%s'\n", dst_mac_str);
+		return 1;
+	}
+
+	rfd = socket(AF_INET8, SOCK_RAW, IPPROTO_ICMP);
+	if (rfd < 0) {
+		perror("socket(AF_INET8, SOCK_RAW, IPPROTO_ICMP)");
+		return 1;
+	}
+	fill_addr(&local, srn, sla, 0);
+	if (bind(rfd, (struct sockaddr *)&local, sizeof(local)) < 0) {
+		perror("pmtud-df raw bind");
+		close(rfd);
+		return 1;
+	}
+
+	pfd_tx = socket(AF_PACKET, SOCK_DGRAM, htons(ETH_P_IPV8));
+	if (pfd_tx < 0) {
+		perror("socket(AF_PACKET)");
+		close(rfd);
+		return 1;
+	}
+
+	memset(&sll, 0, sizeof(sll));
+	sll.sll_family = AF_PACKET;
+	sll.sll_protocol = htons(ETH_P_IPV8);
+	sll.sll_ifindex = (int)if_nametoindex(ifname);
+	sll.sll_halen = 6;
+	memcpy(sll.sll_addr, dmac, 6);
+
+	memset(pkt, 0, sizeof(pkt));
+	v = htonl(0x80000000u);
+	memcpy(pkt + 0, &v, 4);
+	v = htonl(srn);
+	memcpy(pkt + 4, &v, 4);
+	v = htonl(drn);
+	memcpy(pkt + 8, &v, 4);
+
+	pkt[12] = 0x45;
+	pkt[14] = (uint8_t)((sizeof(pkt) - 12) >> 8);
+	pkt[15] = (uint8_t)((sizeof(pkt) - 12) & 0xff);
+	pkt[18] = 0x40; /* IP_DF */
+	pkt[20] = 64;   /* ttl */
+	pkt[21] = IPPROTO_UDP;
+	v = htonl(sla);
+	memcpy(pkt + 24, &v, 4);
+	v = htonl(dla);
+	memcpy(pkt + 28, &v, 4);
+	csum = ip4_csum16(pkt + 12, 20);
+	pkt[22] = (uint8_t)(csum >> 8);
+	pkt[23] = (uint8_t)(csum & 0xff);
+
+	if (sendto(pfd_tx, pkt, sizeof(pkt), 0, (struct sockaddr *)&sll,
+		   sizeof(sll)) < 0) {
+		perror("pmtud-df AF_PACKET sendto");
+		close(pfd_tx);
+		close(rfd);
+		return 1;
+	}
+	close(pfd_tx);
+
+	pfd.fd = rfd;
+	pfd.events = POLLIN;
+	if (poll(&pfd, 1, 3000) <= 0) {
+		fprintf(stderr, "v8-pmtud-df: timeout waiting for ICMP_FRAG_NEEDED\n");
+		close(rfd);
+		return 1;
+	}
+	n = recv(rfd, rbuf, sizeof(rbuf), 0);
+	close(rfd);
+	if (n < 40) {
+		fprintf(stderr, "v8-pmtud-df: short icmp (%zd)\n", n);
+		return 1;
+	}
+	{
+		const struct icmphdr *ic = (const struct icmphdr *)(rbuf + 32);
+		uint16_t got_mtu = ntohs(ic->un.frag.mtu);
+
+		if (ic->type != ICMP_DEST_UNREACH ||
+		    ic->code != ICMP_FRAG_NEEDED ||
+		    got_mtu != exp_mtu) {
+			fprintf(stderr,
+				"v8-pmtud-df: type=%u code=%u mtu=%u (expected %u)\n",
+				ic->type, ic->code, got_mtu, exp_mtu);
+			return 1;
+		}
+		printf("v8-pmtud-df: received ICMP_FRAG_NEEDED mtu=%u\n", got_mtu);
+	}
 	return 0;
 }
 
@@ -610,6 +790,28 @@ int main(int argc, char **argv)
 			return 1;
 		}
 		return run_v8_frag_send(rn, la, drn, dla, port);
+	}
+
+	if (argc == 5 && !strcmp(argv[1], "v8-frag-srv")) {
+		if (!parse_u32(argv[2], &rn) || !parse_la(argv[3], &la) ||
+		    !parse_port(argv[4], &port)) {
+			fprintf(stderr, "bad v8-frag-srv args\n");
+			return 1;
+		}
+		return run_v8_frag_srv(rn, la, port);
+	}
+
+	if (argc == 9 && !strcmp(argv[1], "v8-pmtud-df")) {
+		uint32_t exp_mtu = 0;
+
+		if (!parse_u32(argv[4], &rn) || !parse_la(argv[5], &la) ||
+		    !parse_u32(argv[6], &drn) || !parse_la(argv[7], &dla) ||
+		    !parse_u32(argv[8], &exp_mtu)) {
+			fprintf(stderr, "bad v8-pmtud-df args\n");
+			return 1;
+		}
+		return run_v8_pmtud_df(argv[2], argv[3], rn, la, drn, dla,
+				       (uint16_t)exp_mtu);
 	}
 
 	if (argc == 6 && !strcmp(argv[1], "v8-pmtud")) {

@@ -43,6 +43,7 @@ struct ipv8_tcp_sock {
 	u32 rcv_wnd;
 	u16 mss;
 	u8 rtx_count;
+	bool nodelay;
 
 	struct list_head accept_q;
 	struct list_head accept_node;
@@ -886,13 +887,55 @@ static __poll_t ipv8_tcp_poll(struct file *file, struct socket *sock,
 static int ipv8_tcp_setsockopt(struct socket *sock, int level, int optname,
 			       sockptr_t optval, unsigned int optlen)
 {
+	struct sock *sk = sock->sk;
+	struct ipv8_tcp_sock *isk = ipv8_tsk(sk);
+	int val;
+
+	if (optlen < sizeof(int))
+		return -EINVAL;
+	if (copy_from_sockptr(&val, optval, sizeof(int)))
+		return -EFAULT;
+
+	if (level == SOL_TCP && optname == TCP_NODELAY) {
+		lock_sock(sk);
+		isk->nodelay = (val != 0);
+		release_sock(sk);
+		return 0;
+	}
+	if (level == SOL_SOCKET && optname == SO_REUSEADDR) {
+		lock_sock(sk);
+		sk->sk_reuse = (val != 0) ? SK_CAN_REUSE : SK_NO_REUSE;
+		release_sock(sk);
+		return 0;
+	}
 	return -ENOPROTOOPT;
 }
 
 static int ipv8_tcp_getsockopt(struct socket *sock, int level, int optname,
 			       char __user *optval, int __user *optlen)
 {
-	return -ENOPROTOOPT;
+	struct sock *sk = sock->sk;
+	struct ipv8_tcp_sock *isk = ipv8_tsk(sk);
+	int len, val;
+
+	if (get_user(len, optlen))
+		return -EFAULT;
+	if (len < 0)
+		return -EINVAL;
+
+	if (level == SOL_TCP && optname == TCP_NODELAY)
+		val = isk->nodelay ? 1 : 0;
+	else if (level == SOL_SOCKET && optname == SO_REUSEADDR)
+		val = (sk->sk_reuse == SK_CAN_REUSE) ? 1 : 0;
+	else
+		return -ENOPROTOOPT;
+
+	len = min_t(int, len, (int)sizeof(int));
+	if (put_user(len, optlen))
+		return -EFAULT;
+	if (copy_to_user(optval, &val, len))
+		return -EFAULT;
+	return 0;
 }
 
 static const struct proto_ops ipv8_stream_ops = {

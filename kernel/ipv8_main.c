@@ -336,6 +336,24 @@ int ipv8_rcv_skb(struct sk_buff *skb)
 		return ipv8_v4_fallback(skb);
 	}
 
+	if (is_frag) {
+		bool is_local;
+
+		rcu_read_lock();
+		is_local = ipv8_addr_is_local(net, shim->daddr_rn,
+					      ip4->daddr, -1);
+		rcu_read_unlock();
+		if (is_local || !ipv8_net_ip_forward(net)) {
+			skb = ipv8_frag_reassemble(net, skb);
+			if (!skb)
+				return NET_RX_SUCCESS;
+			shim = ipv8_shim_hdr(skb);
+			ip4 = ipv8_inner_ip4(skb);
+			hlen = IPV8_SHIM_LEN + ip4->ihl * 4;
+			is_frag = false;
+		}
+	}
+
 	if (!is_frag) {
 		if (ipv8_sock_rcv(net, skb, shim, ip4, hlen) == 0)
 			return NET_RX_SUCCESS;
@@ -502,6 +520,7 @@ static void __exit ipv8_exit(void)
 	ipv8_genl_exit();
 	ipv8_addr_exit();
 	ipv8_neigh_exit();
+	ipv8_frag_flush_net(NULL);
 	ipv8_fib_flush();
 	pr_info("ipv8: unloaded\n");
 }
