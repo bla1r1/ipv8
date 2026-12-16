@@ -40,6 +40,11 @@ int ipv8_dev_xmit_oif(struct net *net, struct sk_buff *skb, int oif,
 		kfree_skb(skb);
 		return -ENODEV;
 	}
+	if (skb->len > out->mtu) {
+		rcu_read_unlock();
+		kfree_skb(skb);
+		return -EMSGSIZE;
+	}
 	if (out->addr_len == ETH_ALEN &&
 	    !ipv8_neigh_get_one(daddr_rn, daddr_la, oif, &neigh)) {
 		lladdr = neigh.lladdr;

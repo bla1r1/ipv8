@@ -48,19 +48,20 @@ static int ipv8_repack_v4(struct sk_buff *skb, unsigned int hlen)
 {
 	struct ipv8hdr old;
 	struct iphdr *ip4;
+	unsigned int extra;
 
-	if (!skb->dev || skb_ensure_writable(skb, hlen))
+	if (!skb->dev || hlen < IPV8_MIN_HDR_LEN || skb_ensure_writable(skb, hlen))
 		return -1;
-
+	extra = hlen - IPV8_MIN_HDR_LEN;
 	old = *ipv8_hdr(skb);
 	skb_scrub_packet(skb, false);
-	skb_pull(skb, 8);
+	skb_pull(skb, 8 + extra);
 
 	ip4 = (struct iphdr *)skb->data;
 	ip4->version	= 4;
-	ip4->ihl	= ipv8_hdrlen(&old) - 2;
+	ip4->ihl	= 5;
 	ip4->tos	= old.tos;
-	ip4->tot_len	= htons(ntohs(old.tot_len) - 8);
+	ip4->tot_len	= htons(ntohs(old.tot_len) - 8 - extra);
 	ip4->id		= old.id;
 	ip4->frag_off	= old.frag_off;
 	ip4->ttl	= old.ttl;
@@ -103,6 +104,12 @@ int ipv8_vrf_forward(struct sk_buff *skb, unsigned int hlen, __be32 daddr_rn,
 	char vrf_name[IFNAMSIZ];
 	struct net *net;
 	struct net_device *vrf;
+
+	if (!skb->dev) {
+		atomic64_inc(&ipv8_stats.rx_dropped);
+		kfree_skb(skb);
+		return NET_RX_DROP;
+	}
 
 	/* skb_scrub_packet() may clear skb->dev, so resolve the netns first. */
 	net = dev_net(skb->dev);
@@ -193,6 +200,10 @@ int ipv8_rcv_skb(struct sk_buff *skb)
 	iph = ipv8_hdr(skb);
 
 	if (unlikely(!ipv8_hdr_csum_ok(skb, hlen)))
+		goto drop;
+
+	/* Drop unreassembled IPv8 fragments rather than delivering partial L4. */
+	if (unlikely(iph->frag_off & htons(IP_MF | IP_OFFSET)))
 		goto drop;
 
 	atomic64_inc(&ipv8_stats.rx_packets);

@@ -293,5 +293,68 @@ int main(void)
 		return 1;
 	printf("Test D2 sent (%zu bytes ICMPv8 echo request with ttl=1)\n", len);
 
+	/* Test E: AF_INET8 SOCK_RAW send/recv (IPPROTO_ICMP via 8-in-4 tunnel) */
+	{
+		struct sockaddr_in8 raw_rx, raw_tx, rpeer;
+		struct pollfd pfd;
+		uint8_t rbuf[256];
+		socklen_t rplen;
+		ssize_t rn_got;
+		size_t ilen;
+		int rfd;
+
+		rfd = socket(AF_INET8, SOCK_RAW, IPPROTO_ICMP);
+		if (rfd < 0) {
+			perror("socket(AF_INET8, SOCK_RAW, IPPROTO_ICMP)");
+			return 1;
+		}
+		memset(&raw_rx, 0, sizeof(raw_rx));
+		raw_rx.sin8_family = AF_INET8;
+		raw_rx.sin8_rn = htonl(64512u);
+		raw_rx.sin8_la = htonl(0x0a000003u);
+		if (bind(rfd, (struct sockaddr *)&raw_rx, sizeof(raw_rx)) < 0) {
+			perror("bind(SOCK_RAW)");
+			close(rfd);
+			return 1;
+		}
+		ilen = build_echo(icmp, 0x4242, 7, "raw-ping");
+		if (!ilen) {
+			close(rfd);
+			return 1;
+		}
+		memset(&raw_tx, 0, sizeof(raw_tx));
+		raw_tx.sin8_family = AF_INET8;
+		raw_tx.sin8_rn = htonl(64512u);
+		raw_tx.sin8_la = htonl(0x0a000003u);
+		if (sendto(rfd, icmp, ilen, 0, (struct sockaddr *)&raw_tx,
+			   sizeof(raw_tx)) != (ssize_t)ilen) {
+			perror("sendto(SOCK_RAW)");
+			close(rfd);
+			return 1;
+		}
+		memset(&pfd, 0, sizeof(pfd));
+		pfd.fd = rfd;
+		pfd.events = POLLIN;
+		if (poll(&pfd, 1, 2000) <= 0) {
+			perror("poll(SOCK_RAW)");
+			close(rfd);
+			return 1;
+		}
+		rplen = sizeof(rpeer);
+		rn_got = recvfrom(rfd, rbuf, sizeof(rbuf), 0,
+				  (struct sockaddr *)&rpeer, &rplen);
+		if (rn_got != (ssize_t)(IPV8_MIN_HDR_LEN + ilen) ||
+		    ((const struct ipv8hdr *)rbuf)->protocol != IPPROTO_ICMP ||
+		    rpeer.sin8_family != AF_INET8) {
+			fprintf(stderr, "Test E mismatch: got=%zd exp=%zu\n",
+				rn_got, IPV8_MIN_HDR_LEN + ilen);
+			close(rfd);
+			return 1;
+		}
+		close(rfd);
+		printf("Test E passed (AF_INET8 SOCK_RAW IPPROTO_ICMP, %zd bytes)\n",
+		       rn_got);
+	}
+
 	return 0;
 }

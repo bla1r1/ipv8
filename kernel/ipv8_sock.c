@@ -8,6 +8,7 @@
 #include <linux/netdevice.h>
 #include <linux/capability.h>
 #include <linux/rcupdate.h>
+#include <net/checksum.h>
 #include <net/net_namespace.h>
 #include <uapi/linux/ipv8.h>
 #include "ipv8_internal.h"
@@ -30,6 +31,29 @@ static DEFINE_SPINLOCK(ipv8_sock_lock);
 static struct proto ipv8_proto = { .name = "IPV8", .owner = THIS_MODULE,
 				   .obj_size = sizeof(struct ipv8_sock) };
 static const struct proto_ops ipv8_dgram_ops;
+
+static __sum16 ipv8_udp_csum(__be32 srn, __be32 sla, __be32 drn, __be32 dla,
+			     unsigned int ulen, const struct sk_buff *skb,
+			     unsigned int uoff)
+{
+	struct {
+		__be32 srn;
+		__be32 sla;
+		__be32 drn;
+		__be32 dla;
+		__be32 proto_len;
+	} ph = {
+		.srn = srn,
+		.sla = sla,
+		.drn = drn,
+		.dla = dla,
+		.proto_len = htonl(((u32)IPPROTO_UDP << 16) | (u32)ulen),
+	};
+	__wsum csum = csum_partial(&ph, sizeof(ph), 0);
+
+	csum = skb_checksum(skb, uoff, ulen, csum);
+	return csum_fold(csum);
+}
 
 static __be16 ipv8_new_port(void)
 {
@@ -64,15 +88,23 @@ static bool ipv8_busy(struct sock *sk, __be16 port, __be32 rn, __be32 la)
 static int ipv8_create(struct net *net, struct socket *sock, int proto, int kern)
 {
 	struct sock *sk;
-	if (sock->type != SOCK_DGRAM)
+	if (sock->type == SOCK_DGRAM) {
+		if (proto != 0 && proto != IPPROTO_UDP)
+			return -EPROTONOSUPPORT;
+		proto = IPPROTO_UDP;
+	} else if (sock->type == SOCK_RAW) {
+		if (!ns_capable(net->user_ns, CAP_NET_RAW))
+			return -EPERM;
+		if (proto < 0 || proto > 255)
+			return -EPROTONOSUPPORT;
+	} else {
 		return -ESOCKTNOSUPPORT;
-	if (proto != 0 && proto != IPPROTO_UDP)
-		return -EPROTONOSUPPORT;
+	}
 	sk = sk_alloc(net, AF_INET8, GFP_KERNEL, &ipv8_proto, kern);
 	if (!sk)
 		return -ENOMEM;
 	sock_init_data(sock, sk);
-	sk->sk_protocol = IPPROTO_UDP;
+	sk->sk_protocol = (u16)proto;
 	sock->ops = &ipv8_dgram_ops;
 	spin_lock_bh(&ipv8_sock_lock);
 	list_add_tail(&ipv8_sk(sk)->node, &ipv8_sock_list);
@@ -127,13 +159,19 @@ static int ipv8_bind(struct socket *sock, ipv8_sockaddr_t *a, int len)
 			return -EADDRNOTAVAIL;
 	}
 	lock_sock(sk);
-	port = sin8->sin8_port ? sin8->sin8_port : ipv8_new_port();
-	if (ipv8_busy(sk, port, sin8->sin8_rn, sin8->sin8_la))
-		err = -EADDRINUSE;
-	else {
-		isk->bind_port = port;
+	if (sk->sk_type == SOCK_RAW) {
+		isk->bind_port = sin8->sin8_port;
 		isk->bind_rn = sin8->sin8_rn;
 		isk->bind_la = sin8->sin8_la;
+	} else {
+		port = sin8->sin8_port ? sin8->sin8_port : ipv8_new_port();
+		if (ipv8_busy(sk, port, sin8->sin8_rn, sin8->sin8_la))
+			err = -EADDRINUSE;
+		else {
+			isk->bind_port = port;
+			isk->bind_rn = sin8->sin8_rn;
+			isk->bind_la = sin8->sin8_la;
+		}
 	}
 	release_sock(sk);
 	return err;
@@ -149,7 +187,7 @@ static int ipv8_connect(struct socket *sock, ipv8_sockaddr_t *a,
 		return -EINVAL;
 	if (sin8->sin8_family != AF_INET8)
 		return -EAFNOSUPPORT;
-	if (!sin8->sin8_port)
+	if (sk->sk_type == SOCK_DGRAM && !sin8->sin8_port)
 		return -EINVAL;
 	lock_sock(sk);
 	isk->peer_rn = sin8->sin8_rn;
@@ -189,16 +227,19 @@ static int ipv8_sendmsg(struct socket *sock, struct msghdr *msg, size_t len)
 	struct sk_buff *skb;
 	struct ipv8hdr *iph;
 	struct udphdr *uh;
+	bool is_raw = (sk->sk_type == SOCK_RAW);
+	size_t l4_hdr = is_raw ? 0 : sizeof(struct udphdr);
 	__be32 drn = 0, dla = 0, tun = 0;
-	__be16 dport;
+	__be16 dport = 0;
 	int mode = 0, oif = 0, err;
 
 	if (msg->msg_name && msg->msg_namelen < (int)sizeof(*sin8))
 		return -EINVAL;
-	if (len > 0xFFFFu - IPV8_MIN_HDR_LEN - sizeof(struct udphdr))
+	if (len > 0xFFFFu - IPV8_MIN_HDR_LEN - l4_hdr)
 		return -EMSGSIZE;
 	if (sin8) {
-		if (sin8->sin8_family != AF_INET8 || !sin8->sin8_port)
+		if (sin8->sin8_family != AF_INET8 ||
+		    (!is_raw && !sin8->sin8_port))
 			return sin8->sin8_family != AF_INET8 ?
 				-EAFNOSUPPORT : -EINVAL;
 		drn = sin8->sin8_rn;
@@ -213,7 +254,7 @@ static int ipv8_sendmsg(struct socket *sock, struct msghdr *msg, size_t len)
 	}
 
 	lock_sock(sk);
-	if (!isk->bind_port)
+	if (!is_raw && !isk->bind_port)
 		isk->bind_port = ipv8_new_port();
 	rcu_read_lock();
 	rt = ipv8_fib_lookup(drn, dla);
@@ -228,8 +269,8 @@ static int ipv8_sendmsg(struct socket *sock, struct msghdr *msg, size_t len)
 	rcu_read_unlock();
 
 	skb = sock_alloc_send_skb(sk, LL_MAX_HEADER + sizeof(struct iphdr) +
-				  IPV8_MIN_HDR_LEN + sizeof(struct udphdr) +
-				  len, msg->msg_flags & MSG_DONTWAIT, &err);
+				  IPV8_MIN_HDR_LEN + l4_hdr + len,
+				  msg->msg_flags & MSG_DONTWAIT, &err);
 	if (!skb) {
 		release_sock(sk);
 		return err ? err : -ENOBUFS;
@@ -240,25 +281,38 @@ static int ipv8_sendmsg(struct socket *sock, struct msghdr *msg, size_t len)
 	iph = (struct ipv8hdr *)skb_put(skb, IPV8_MIN_HDR_LEN);
 	memset(iph, 0, sizeof(*iph));
 	iph->version_ihl = (IPV8_VERSION << 4) | IPV8_MIN_IHL;
-	iph->tot_len = htons(IPV8_MIN_HDR_LEN + sizeof(*uh) + len);
+	iph->tot_len = htons(IPV8_MIN_HDR_LEN + l4_hdr + len);
 	iph->ttl = 64;
-	iph->protocol = IPPROTO_UDP;
+	iph->protocol = is_raw ?
+		(sk->sk_protocol ? (u8)sk->sk_protocol : IPPROTO_RAW) :
+		IPPROTO_UDP;
 	iph->saddr_rn = isk->bind_rn;
 	iph->saddr_la = isk->bind_la;
 	iph->daddr_rn = drn;
 	iph->daddr_la = dla;
 	iph->check = ipv8_hdr_calc_csum(iph, IPV8_MIN_HDR_LEN);
 
-	uh = (struct udphdr *)skb_put(skb, sizeof(*uh));
-	uh->source = isk->bind_port;
-	uh->dest = dport;
-	uh->len = htons(sizeof(*uh) + len);
-	uh->check = 0;
+	if (!is_raw) {
+		uh = (struct udphdr *)skb_put(skb, sizeof(*uh));
+		uh->source = isk->bind_port;
+		uh->dest = dport;
+		uh->len = htons(sizeof(*uh) + len);
+		uh->check = 0;
+	} else {
+		uh = NULL;
+	}
 
 	if (len && memcpy_from_msg(skb_put(skb, len), msg, len)) {
 		kfree_skb(skb);
 		release_sock(sk);
 		return -EFAULT;
+	}
+	if (uh) {
+		uh->check = ipv8_udp_csum(iph->saddr_rn, iph->saddr_la,
+					  drn, dla, sizeof(*uh) + len,
+					  skb, IPV8_MIN_HDR_LEN);
+		if (!uh->check)
+			uh->check = CSUM_MANGLED_0;
 	}
 	atomic64_inc(&ipv8_stats.tx_packets);
 	atomic64_add(skb->len, &ipv8_stats.tx_bytes);
@@ -376,7 +430,8 @@ static struct ipv8_sock *ipv8_sock_find(struct net *net, __be16 port,
 	struct ipv8_sock *isk, *best = NULL;
 
 	list_for_each_entry(isk, &ipv8_sock_list, node) {
-		if (sock_net(&isk->sk) != net || isk->bind_port != port)
+		if (isk->sk.sk_type != SOCK_DGRAM ||
+		    sock_net(&isk->sk) != net || isk->bind_port != port)
 			continue;
 		if (isk->bind_rn && isk->bind_rn != rn)
 			continue;
@@ -390,14 +445,58 @@ static struct ipv8_sock *ipv8_sock_find(struct net *net, __be16 port,
 	return best;
 }
 
+static void ipv8_raw_deliver(struct net *net, struct sk_buff *skb,
+			     const struct ipv8hdr *iph)
+{
+	struct ipv8_sock *isk;
+
+	spin_lock_bh(&ipv8_sock_lock);
+	list_for_each_entry(isk, &ipv8_sock_list, node) {
+		struct sk_buff *cskb;
+		struct ipv8_skb_cb *cb;
+		bool local;
+
+		if (isk->sk.sk_type != SOCK_RAW || sock_net(&isk->sk) != net)
+			continue;
+		if (isk->sk.sk_protocol && isk->sk.sk_protocol != iph->protocol)
+			continue;
+		if (isk->bind_rn && isk->bind_rn != iph->daddr_rn)
+			continue;
+		if (isk->bind_la && isk->bind_la != iph->daddr_la)
+			continue;
+		if (!isk->bind_rn && !isk->bind_la && ipv8_addr_count() > 0) {
+			rcu_read_lock();
+			local = ipv8_addr_is_local(iph->daddr_rn,
+						   iph->daddr_la, -1);
+			rcu_read_unlock();
+			if (!local)
+				continue;
+		}
+		cskb = skb_clone(skb, GFP_ATOMIC);
+		if (!cskb)
+			continue;
+		cb = IPV8_CB(cskb);
+		cb->saddr_rn = iph->saddr_rn;
+		cb->saddr_la = iph->saddr_la;
+		cb->sport = 0;
+		skb_dst_drop(cskb);
+		if (sock_queue_rcv_skb(&isk->sk, cskb))
+			kfree_skb(cskb);
+	}
+	spin_unlock_bh(&ipv8_sock_lock);
+}
+
 int ipv8_sock_rcv(struct net *net, struct sk_buff *skb,
 		  const struct ipv8hdr *iph, unsigned int hlen)
 {
 	struct udphdr *uh;
 	struct ipv8_sock *isk;
 	struct sock *sk;
+	unsigned int ulen;
 	bool local;
 	int err;
+
+	ipv8_raw_deliver(net, skb, iph);
 
 	if (iph->protocol != IPPROTO_UDP)
 		return 1;
@@ -405,7 +504,12 @@ int ipv8_sock_rcv(struct net *net, struct sk_buff *skb,
 		return 1;
 	iph = (const struct ipv8hdr *)skb->data;
 	uh = (struct udphdr *)(skb->data + hlen);
-	if (ntohs(uh->len) < sizeof(*uh))
+	ulen = ntohs(uh->len);
+	if (ulen < sizeof(*uh) || ulen > skb->len - hlen)
+		return 1;
+	if (uh->check &&
+	    ipv8_udp_csum(iph->saddr_rn, iph->saddr_la, iph->daddr_rn,
+			  iph->daddr_la, ulen, skb, hlen))
 		return 1;
 
 	spin_lock_bh(&ipv8_sock_lock);
