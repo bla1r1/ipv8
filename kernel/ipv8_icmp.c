@@ -63,6 +63,10 @@ void ipv8_icmp_send_error(struct net *net, struct sk_buff *orig_skb,
 	char *p;
 	__be32 srn = 0, sla = 0;
 
+	if (orig_skb->pkt_type != PACKET_HOST)
+		return;
+
+	ratelimit_set_flags(&ipv8_icmp_rl, RATELIMIT_MSG_ON_RELEASE);
 	if (!__ratelimit(&ipv8_icmp_rl))
 		return;
 

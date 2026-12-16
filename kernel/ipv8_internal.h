@@ -107,6 +107,7 @@ int ipv8_fib_get_at(const struct net *net, unsigned int index,
 		    struct ipv8_route *out);
 bool ipv8_fib_has_tunnel_peer(const struct net *net, __be32 peer_v4);
 void ipv8_fib_flush_net(const struct net *net);
+void ipv8_fib_flush_oif(const struct net *net, int oif);
 void ipv8_fib_flush(void);
 unsigned int ipv8_fib_count(const struct net *net);
 
@@ -123,6 +124,7 @@ int ipv8_neigh_get_one(const struct net *net, __be32 rn, __be32 la, int oif,
 int ipv8_neigh_get_at(const struct net *net, unsigned int index,
 		      struct ipv8_neigh *out);
 void ipv8_neigh_flush_net(const struct net *net);
+void ipv8_neigh_flush_oif(const struct net *net, int oif);
 void ipv8_neigh_flush(void);
 unsigned int ipv8_neigh_count(const struct net *net);
 
@@ -140,6 +142,7 @@ bool ipv8_addr_pick_src(const struct net *net, __be32 *rn_out, __be32 *la_out,
 int ipv8_addr_get_at(const struct net *net, unsigned int index,
 		     struct ipv8_ifaddr *out);
 void ipv8_addr_flush_net(const struct net *net);
+void ipv8_addr_flush_oif(const struct net *net, int oif);
 void ipv8_addr_flush(void);
 unsigned int ipv8_addr_count(const struct net *net);
 

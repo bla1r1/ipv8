@@ -5,6 +5,8 @@
 #include <linux/skbuff.h>
 #include <linux/netdevice.h>
 #include <linux/ip.h>
+#include <linux/udp.h>
+#include <linux/tcp.h>
 #include <linux/icmp.h>
 #include <net/ip.h>
 #include <linux/if_ether.h>
@@ -77,6 +79,35 @@ static int ipv8_repack_v4(struct sk_buff *skb, unsigned int hlen)
 	skb_reset_mac_header(skb);
 	skb_reset_network_header(skb);
 	skb_set_transport_header(skb, ip4->ihl * 4);
+
+	/*
+	 * Strip saddr_rn/daddr_rn out of the L4 pseudo-header checksum so VRF
+	 * decapsulation produces valid UDP/TCP checksums for the IPv4 stack.
+	 */
+	if (!(old.frag_off & htons(IP_OFFSET)) &&
+	    (old.saddr_rn || old.daddr_rn)) {
+		if (old.protocol == IPPROTO_UDP &&
+		    pskb_may_pull(skb, sizeof(*ip4) + sizeof(struct udphdr))) {
+			struct udphdr *uh = (struct udphdr *)(skb->data + sizeof(*ip4));
+
+			if (uh->check) {
+				inet_proto_csum_replace4(&uh->check, skb,
+							 old.saddr_rn, 0, true);
+				inet_proto_csum_replace4(&uh->check, skb,
+							 old.daddr_rn, 0, true);
+				if (!uh->check)
+					uh->check = CSUM_MANGLED_0;
+			}
+		} else if (old.protocol == IPPROTO_TCP &&
+			   pskb_may_pull(skb, sizeof(*ip4) + sizeof(struct tcphdr))) {
+			struct tcphdr *th = (struct tcphdr *)(skb->data + sizeof(*ip4));
+
+			inet_proto_csum_replace4(&th->check, skb,
+						 old.saddr_rn, 0, true);
+			inet_proto_csum_replace4(&th->check, skb,
+						 old.daddr_rn, 0, true);
+		}
+	}
 
 	return 0;
 }
@@ -236,11 +267,18 @@ int ipv8_rcv_skb(struct sk_buff *skb)
 	rcu_read_lock();
 	if (ipv8_addr_is_local(net, iph->daddr_rn, iph->daddr_la, -1)) {
 		rcu_read_unlock();
-		ipv8_icmp_send_error(net, skb, iph, hlen, ICMP_DEST_UNREACH,
-				     ICMP_PORT_UNREACH);
+		if (skb->pkt_type == PACKET_HOST &&
+		    iph->protocol != IPPROTO_ICMP)
+			ipv8_icmp_send_error(net, skb, iph, hlen,
+					     ICMP_DEST_UNREACH,
+					     ICMP_PORT_UNREACH);
 		goto drop;
 	}
 	rcu_read_unlock();
+
+	/* Do not forward broadcast/multicast frames or emit ICMP errors on them. */
+	if (skb->pkt_type != PACKET_HOST)
+		goto drop;
 
 	if (unlikely(iph->ttl <= 1)) {
 		ipv8_icmp_send_error(net, skb, iph, hlen, ICMP_TIME_EXCEEDED,
@@ -274,6 +312,8 @@ int ipv8_rcv_skb(struct sk_buff *skb)
 	atomic64_inc(&ipv8_net_stats(net)->fwd_packets);
 
 	if (tunnel_v4_dst) {
+		if (skb->len > 0xFFFFu - sizeof(struct iphdr))
+			goto drop;
 		ipv8_tunnel_xmit(net, skb, tunnel_v4_dst);
 		return NET_RX_SUCCESS;
 	}

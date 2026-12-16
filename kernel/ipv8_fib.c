@@ -41,6 +41,8 @@ int ipv8_fib_add(const struct net *net, __be32 rn, __be32 la, u8 prefix_len,
 	if (fwd_mode != IPV8_FWD_NATIVE && fwd_mode != IPV8_FWD_VRF)
 		return -EINVAL;
 
+	la &= ipv8_la_mask(prefix_len);
+
 	rt = kzalloc(sizeof(*rt), GFP_KERNEL);
 	if (!rt)
 		return -ENOMEM;
@@ -79,6 +81,8 @@ int ipv8_fib_del(const struct net *net, __be32 rn, __be32 la, u8 prefix_len)
 	struct ipv8_route *rt;
 	unsigned long flags;
 	int err = -ENOENT;
+
+	la &= ipv8_la_mask(prefix_len);
 
 	spin_lock_irqsave(&ipv8_fib_lock, flags);
 	list_for_each_entry(rt, &ipv8_fib, list) {
@@ -200,6 +204,25 @@ void ipv8_fib_flush_net(const struct net *net)
 
 	if (removed)
 		rcu_barrier();
+}
+
+void ipv8_fib_flush_oif(const struct net *net, int oif)
+{
+	struct ipv8_route *rt, *tmp;
+	unsigned long flags;
+
+	if (!net || oif <= 0)
+		return;
+
+	spin_lock_irqsave(&ipv8_fib_lock, flags);
+	list_for_each_entry_safe(rt, tmp, &ipv8_fib, list) {
+		if (!net_eq(rt->net, net) || rt->oif != oif)
+			continue;
+		list_del_rcu(&rt->list);
+		ipv8_fib_routes--;
+		kfree_rcu(rt, rcu);
+	}
+	spin_unlock_irqrestore(&ipv8_fib_lock, flags);
 }
 
 void ipv8_fib_flush(void)

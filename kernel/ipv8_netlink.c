@@ -56,8 +56,11 @@ static int ipv8_route_add(struct sk_buff *skb, struct genl_info *info)
 		if (prefix > IPV8_MAX_PREFIX_LEN)
 			return -EINVAL;
 	}
-	if (info->attrs[IPV8_ATTR_FWD_MODE])
+	if (info->attrs[IPV8_ATTR_FWD_MODE]) {
 		mode = nla_get_u32(info->attrs[IPV8_ATTR_FWD_MODE]);
+		if (mode > IPV8_FWD_VRF)
+			return -EINVAL;
+	}
 	if (info->attrs[IPV8_ATTR_IFINDEX])
 		oif = nla_get_u32(info->attrs[IPV8_ATTR_IFINDEX]);
 	if (info->attrs[IPV8_ATTR_GW_LA])

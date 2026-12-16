@@ -288,6 +288,12 @@ static int ipv8_sendmsg(struct socket *sock, struct msghdr *msg, size_t len)
 	nexthop_la = rt->gw_la ? rt->gw_la : dla;
 	rcu_read_unlock();
 
+	if (tun &&
+	    len > 0xFFFFu - sizeof(struct iphdr) - IPV8_MIN_HDR_LEN - l4_hdr) {
+		release_sock(sk);
+		return -EMSGSIZE;
+	}
+
 	skb = sock_alloc_send_skb(sk, LL_MAX_HEADER + sizeof(struct iphdr) +
 				  IPV8_MIN_HDR_LEN + l4_hdr + len,
 				  msg->msg_flags & MSG_DONTWAIT, &err);
@@ -455,7 +461,8 @@ static const struct net_proto_family ipv8_family = {
 };
 
 static struct ipv8_sock *ipv8_sock_find(struct net *net, __be16 port,
-					__be32 rn, __be32 la)
+					__be32 rn, __be32 la,
+					__be32 srn, __be32 sla, __be16 sport)
 {
 	struct ipv8_sock *isk, *best = NULL;
 
@@ -466,6 +473,10 @@ static struct ipv8_sock *ipv8_sock_find(struct net *net, __be16 port,
 		if (isk->bind_rn && isk->bind_rn != rn)
 			continue;
 		if (isk->bind_la && isk->bind_la != la)
+			continue;
+		if (isk->connected &&
+		    (isk->peer_rn != srn || isk->peer_la != sla ||
+		     (isk->peer_port && isk->peer_port != sport)))
 			continue;
 		if (isk->bind_rn && isk->bind_la)
 			return isk;
@@ -493,6 +504,10 @@ static void ipv8_raw_deliver(struct net *net, struct sk_buff *skb,
 		if (isk->bind_rn && isk->bind_rn != iph->daddr_rn)
 			continue;
 		if (isk->bind_la && isk->bind_la != iph->daddr_la)
+			continue;
+		if (isk->connected &&
+		    (isk->peer_rn != iph->saddr_rn ||
+		     isk->peer_la != iph->saddr_la))
 			continue;
 		if (!isk->bind_rn && !isk->bind_la && ipv8_addr_count(net) > 0) {
 			rcu_read_lock();
@@ -543,7 +558,8 @@ int ipv8_sock_rcv(struct net *net, struct sk_buff *skb,
 		return 1;
 
 	spin_lock_bh(&ipv8_sock_lock);
-	isk = ipv8_sock_find(net, uh->dest, iph->daddr_rn, iph->daddr_la);
+	isk = ipv8_sock_find(net, uh->dest, iph->daddr_rn, iph->daddr_la,
+			     iph->saddr_rn, iph->saddr_la, uh->source);
 	if (isk) {
 		struct ipv8_skb_cb *cb = IPV8_CB(skb);
 

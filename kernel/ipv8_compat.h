@@ -81,4 +81,16 @@ static inline void ipv8_iptunnel_xmit(struct sock *sk, struct rtable *rt,
 #endif
 }
 
+/*
+ * Prevent ipv80 from being moved across network namespaces.
+ */
+static inline void ipv8_dev_set_netns_immutable(struct net_device *dev)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
+	dev->netns_immutable = true;
+#else
+	dev->features |= NETIF_F_NETNS_LOCAL;
+#endif
+}
+
 #endif /* _IPV8_COMPAT_H */

@@ -82,3 +82,10 @@ make module-clean   # kernel build artifacts
 
 The VM targets never touch the host kernel: `insmod`/`rmmod` only run inside
 the throwaway QEMU guest.
+
+## Known PoC Limitations
+- Native `ETH_P_IPV8` packets do not traverse Linux Netfilter `INPUT`/`FORWARD`
+  hooks (only `IPv8-in-IPv4` encapsulated outer packets are visible to IPv4
+  netfilter).
+- Forwarding is driven directly by FIB route entries without a separate
+  `ip_forward`-style sysctl toggle.

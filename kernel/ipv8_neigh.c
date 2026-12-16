@@ -201,6 +201,25 @@ void ipv8_neigh_flush_net(const struct net *net)
 		rcu_barrier();
 }
 
+void ipv8_neigh_flush_oif(const struct net *net, int oif)
+{
+	struct ipv8_neigh *neigh, *tmp;
+	unsigned long lock_flags;
+
+	if (!net || oif <= 0)
+		return;
+
+	spin_lock_irqsave(&ipv8_neigh_lock, lock_flags);
+	list_for_each_entry_safe(neigh, tmp, &ipv8_neigh_tbl, list) {
+		if (!net_eq(neigh->net, net) || neigh->oif != oif)
+			continue;
+		list_del_rcu(&neigh->list);
+		ipv8_neigh_entries--;
+		kfree_rcu(neigh, rcu);
+	}
+	spin_unlock_irqrestore(&ipv8_neigh_lock, lock_flags);
+}
+
 void ipv8_neigh_flush(void)
 {
 	struct ipv8_neigh *neigh, *tmp;

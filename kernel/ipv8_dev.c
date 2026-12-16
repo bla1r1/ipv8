@@ -218,6 +218,7 @@ static int __net_init ipv8_dev_net_init(struct net *net)
 		return -ENOMEM;
 
 	dev_net_set(dev, net);
+	ipv8_dev_set_netns_immutable(dev);
 	dev->max_mtu = 65535;
 	dev->min_mtu = 68;
 
@@ -251,12 +252,42 @@ static struct pernet_operations ipv8_dev_net_ops = {
 	.size	= sizeof(struct ipv8_net),
 };
 
+static int ipv8_netdev_event(struct notifier_block *nb, unsigned long event,
+			     void *ptr)
+{
+	struct net_device *dev = netdev_notifier_info_to_dev(ptr);
+	struct net *net = dev_net(dev);
+
+	if (event == NETDEV_UNREGISTER) {
+		ipv8_fib_flush_oif(net, dev->ifindex);
+		ipv8_neigh_flush_oif(net, dev->ifindex);
+		ipv8_addr_flush_oif(net, dev->ifindex);
+	}
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block ipv8_netdev_notifier = {
+	.notifier_call = ipv8_netdev_event,
+};
+
 int ipv8_dev_init(void)
 {
-	return register_pernet_device(&ipv8_dev_net_ops);
+	int err;
+
+	err = register_pernet_device(&ipv8_dev_net_ops);
+	if (err)
+		return err;
+
+	err = register_netdevice_notifier(&ipv8_netdev_notifier);
+	if (err) {
+		unregister_pernet_device(&ipv8_dev_net_ops);
+		return err;
+	}
+	return 0;
 }
 
 void ipv8_dev_exit(void)
 {
+	unregister_netdevice_notifier(&ipv8_netdev_notifier);
 	unregister_pernet_device(&ipv8_dev_net_ops);
 }
