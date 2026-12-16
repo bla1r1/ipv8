@@ -164,6 +164,7 @@ int ipv8_rcv_skb(struct sk_buff *skb)
 	unsigned int hlen, tot_len;
 	u8 fwd_mode;
 	int oif;
+	__be32 nexthop_la;
 	__be32 tunnel_v4_dst;
 
 	skb = skb_share_check(skb, GFP_ATOMIC);
@@ -243,6 +244,7 @@ int ipv8_rcv_skb(struct sk_buff *skb)
 	fwd_mode = rt->fwd_mode;
 	oif = rt->oif;
 	tunnel_v4_dst = rt->tunnel_v4_dst;
+	nexthop_la = rt->gw_la ? rt->gw_la : iph->daddr_la;
 	rcu_read_unlock();
 
 	if (fwd_mode == IPV8_FWD_VRF)
@@ -263,7 +265,7 @@ int ipv8_rcv_skb(struct sk_buff *skb)
 
 	if (oif > 0) {
 		if (ipv8_dev_xmit_oif(net, skb, oif, iph->daddr_rn,
-				      iph->daddr_la, true) < 0) {
+				      nexthop_la, true) < 0) {
 			atomic64_inc(&ipv8_stats.rx_dropped);
 			return NET_RX_DROP;
 		}

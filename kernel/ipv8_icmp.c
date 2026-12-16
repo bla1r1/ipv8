@@ -16,6 +16,7 @@ static void ipv8_icmp_xmit(struct net *net, struct sk_buff *nskb,
 			   __be32 daddr_rn, __be32 daddr_la)
 {
 	struct ipv8_route *rt;
+	__be32 nexthop_la;
 	__be32 tunnel_v4_dst;
 	int oif;
 
@@ -29,6 +30,7 @@ static void ipv8_icmp_xmit(struct net *net, struct sk_buff *nskb,
 
 	tunnel_v4_dst = rt->tunnel_v4_dst;
 	oif = rt->oif;
+	nexthop_la = rt->gw_la ? rt->gw_la : daddr_la;
 	rcu_read_unlock();
 
 	if (tunnel_v4_dst != 0) {
@@ -37,7 +39,7 @@ static void ipv8_icmp_xmit(struct net *net, struct sk_buff *nskb,
 	}
 
 	if (oif > 0) {
-		ipv8_dev_xmit_oif(net, nskb, oif, daddr_rn, daddr_la, false);
+		ipv8_dev_xmit_oif(net, nskb, oif, daddr_rn, nexthop_la, false);
 		return;
 	}
 
@@ -48,6 +50,8 @@ static void ipv8_icmp_xmit(struct net *net, struct sk_buff *nskb,
  * Build an ICMPv8 error message quoting the original packet (header plus up to
  * 8 bytes of payload, as RFC 792 prescribes) and send it back to the source.
  */
+static DEFINE_RATELIMIT_STATE(ipv8_icmp_rl, HZ, 20);
+
 void ipv8_icmp_send_error(struct net *net, struct sk_buff *orig_skb,
 			  const struct ipv8hdr *orig_iph, unsigned int orig_hlen,
 			  u8 type, u8 code)
@@ -57,6 +61,10 @@ void ipv8_icmp_send_error(struct net *net, struct sk_buff *orig_skb,
 	struct icmphdr *ic;
 	unsigned int quote;
 	char *p;
+	__be32 srn = 0, sla = 0;
+
+	if (!__ratelimit(&ipv8_icmp_rl))
+		return;
 
 	/* Never answer an ICMP error with another ICMP error. */
 	if (orig_iph->protocol == IPPROTO_ICMP) {
@@ -99,8 +107,17 @@ void ipv8_icmp_send_error(struct net *net, struct sk_buff *orig_skb,
 	iph->id = orig_iph->id;
 	iph->ttl = 64;
 	iph->protocol = IPPROTO_ICMP;
-	iph->saddr_rn = orig_iph->daddr_rn;
-	iph->saddr_la = orig_iph->daddr_la;
+	rcu_read_lock();
+	if (type != ICMP_ECHOREPLY &&
+	    ipv8_addr_pick_src(net, &srn, &sla,
+			       orig_skb->dev ? orig_skb->dev->ifindex : -1)) {
+		iph->saddr_rn = srn;
+		iph->saddr_la = sla;
+	} else {
+		iph->saddr_rn = orig_iph->daddr_rn;
+		iph->saddr_la = orig_iph->daddr_la;
+	}
+	rcu_read_unlock();
 	iph->daddr_rn = orig_iph->saddr_rn;
 	iph->daddr_la = orig_iph->saddr_la;
 	iph->check = ipv8_hdr_calc_csum(iph, sizeof(*iph));

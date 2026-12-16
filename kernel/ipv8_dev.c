@@ -72,6 +72,7 @@ static netdev_tx_t ipv8_xmit(struct sk_buff *skb, struct net_device *dev)
 	unsigned int hlen;
 	u8 fwd_mode;
 	int oif;
+	__be32 nexthop_la;
 	__be32 tunnel_v4_dst;
 
 	if (skb->len < IPV8_MIN_HDR_LEN)
@@ -101,6 +102,7 @@ static netdev_tx_t ipv8_xmit(struct sk_buff *skb, struct net_device *dev)
 	fwd_mode = rt->fwd_mode;
 	oif = rt->oif;
 	tunnel_v4_dst = rt->tunnel_v4_dst;
+	nexthop_la = rt->gw_la ? rt->gw_la : iph->daddr_la;
 	rcu_read_unlock();
 
 	atomic64_inc(&ipv8_stats.tx_packets);
@@ -118,7 +120,7 @@ static netdev_tx_t ipv8_xmit(struct sk_buff *skb, struct net_device *dev)
 
 	if (oif > 0 && oif != dev->ifindex) {
 		if (ipv8_dev_xmit_oif(dev_net(dev), skb, oif, iph->daddr_rn,
-				      iph->daddr_la, true) < 0) {
+				      nexthop_la, true) < 0) {
 			dev->stats.tx_dropped++;
 			atomic64_inc(&ipv8_stats.rx_dropped);
 		}

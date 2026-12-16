@@ -231,7 +231,7 @@ static int ipv8_sendmsg(struct socket *sock, struct msghdr *msg, size_t len)
 	struct udphdr *uh;
 	bool is_raw = (sk->sk_type == SOCK_RAW);
 	size_t l4_hdr = is_raw ? 0 : sizeof(struct udphdr);
-	__be32 drn = 0, dla = 0, tun = 0;
+	__be32 drn = 0, dla = 0, tun = 0, nexthop_la = 0;
 	__be16 dport = 0;
 	int mode = 0, oif = 0, err;
 
@@ -268,6 +268,7 @@ static int ipv8_sendmsg(struct socket *sock, struct msghdr *msg, size_t len)
 	mode = rt->fwd_mode;
 	oif = rt->oif;
 	tun = rt->tunnel_v4_dst;
+	nexthop_la = rt->gw_la ? rt->gw_la : dla;
 	rcu_read_unlock();
 
 	skb = sock_alloc_send_skb(sk, LL_MAX_HEADER + sizeof(struct iphdr) +
@@ -335,8 +336,8 @@ static int ipv8_sendmsg(struct socket *sock, struct msghdr *msg, size_t len)
 		return (int)len;
 	}
 	if (oif > 0) {
-		err = ipv8_dev_xmit_oif(sock_net(sk), skb, oif, drn, dla,
-					true);
+		err = ipv8_dev_xmit_oif(sock_net(sk), skb, oif, drn,
+					nexthop_la, true);
 		release_sock(sk);
 		return err < 0 ? err : (int)len;
 	}

@@ -70,6 +70,17 @@ echo "$ROUTES"
 echo "$ROUTES" | grep -q "64512-10.0.0.0/24" || { echo "=== VM_TEST_FAIL: route list missing locator ==="; poweroff -f; }
 echo "$ROUTES" | grep -q "127.0.0.1" || { echo "=== VM_TEST_FAIL: route list missing tunnel v4 ==="; poweroff -f; }
 
+echo "=== Resolving a route via IPV8_CMD_ROUTE_GET ==="
+RG="$(ipv8ctl route get 64512-10.0.0.5)"
+echo "$RG"
+echo "$RG" | grep -q "route:     64512-10.0.0.0/24" || { echo "=== VM_TEST_FAIL: route get locator ==="; poweroff -f; }
+echo "$RG" | grep -q "via4:      127.0.0.1" || { echo "=== VM_TEST_FAIL: route get via4 ==="; poweroff -f; }
+echo "$RG" | grep -q "mode:      native" || { echo "=== VM_TEST_FAIL: route get mode ==="; poweroff -f; }
+if ipv8ctl route get 64599-10.0.0.5 2>/dev/null; then
+  echo "=== VM_TEST_FAIL: route get matched a bogus RN ==="
+  poweroff -f
+fi
+
 echo "=== Adding VRF forwarding route ==="
 ipv8ctl route add 64513-10.0.0.0/24 dev lo mode vrf || { echo "=== VM_TEST_FAIL: vrf route add ==="; poweroff -f; }
 ROUTES="$(ipv8ctl route list)"

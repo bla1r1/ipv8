@@ -126,6 +126,33 @@ unsigned int ipv8_addr_count(const struct net *net)
 	return n;
 }
 
+bool ipv8_addr_pick_src(const struct net *net, __be32 *rn_out, __be32 *la_out,
+			int ifindex)
+{
+	struct ipv8_ifaddr *addr;
+	bool have_fallback = false;
+
+	if (!net || !rn_out || !la_out)
+		return false;
+
+	list_for_each_entry_rcu(addr, &ipv8_addr_tbl, list) {
+		if (!net_eq(addr->net, net))
+			continue;
+		if (ifindex >= 0 && addr->ifindex == ifindex) {
+			*rn_out = addr->rn;
+			*la_out = addr->la;
+			return true;
+		}
+		if (!have_fallback) {
+			have_fallback = true;
+			*rn_out = addr->rn;
+			*la_out = addr->la;
+		}
+	}
+
+	return have_fallback;
+}
+
 int ipv8_addr_get_at(const struct net *net, unsigned int index,
 		     struct ipv8_ifaddr *out)
 {

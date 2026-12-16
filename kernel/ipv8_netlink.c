@@ -86,6 +86,59 @@ static int ipv8_route_del(struct sk_buff *skb, struct genl_info *info)
 	return ipv8_fib_del(genl_info_net(info), rn, la, (u8)prefix);
 }
 
+static int ipv8_route_get(struct sk_buff *skb, struct genl_info *info)
+{
+	struct ipv8_route rt = { };
+	struct ipv8_route *match;
+	__be32 rn = 0, la = 0;
+	struct sk_buff *msg;
+	bool found = false;
+	void *hdr;
+
+	if (info->attrs[IPV8_ATTR_RN])
+		rn = nla_get_be32(info->attrs[IPV8_ATTR_RN]);
+	if (info->attrs[IPV8_ATTR_LA])
+		la = nla_get_be32(info->attrs[IPV8_ATTR_LA]);
+
+	rcu_read_lock();
+	match = ipv8_fib_lookup(genl_info_net(info), rn, la);
+	if (match) {
+		rt = *match;
+		found = true;
+	}
+	rcu_read_unlock();
+
+	if (!found)
+		return -ENOENT;
+
+	msg = genlmsg_new(NLMSG_DEFAULT_SIZE, GFP_KERNEL);
+	if (!msg)
+		return -ENOMEM;
+
+	hdr = genlmsg_put(msg, info->snd_portid, info->snd_seq,
+			  &ipv8_genl_family, 0, IPV8_CMD_ROUTE_GET);
+	if (!hdr) {
+		nlmsg_free(msg);
+		return -EMSGSIZE;
+	}
+
+	if (nla_put_be32(msg, IPV8_ATTR_RN, rt.rn) ||
+	    nla_put_be32(msg, IPV8_ATTR_LA, rt.la) ||
+	    nla_put_u32(msg, IPV8_ATTR_PREFIX, rt.prefix_len) ||
+	    nla_put_u32(msg, IPV8_ATTR_FWD_MODE, rt.fwd_mode) ||
+	    nla_put_u32(msg, IPV8_ATTR_IFINDEX, (u32)rt.oif) ||
+	    (rt.gw_la && nla_put_be32(msg, IPV8_ATTR_SRC, rt.gw_la)) ||
+	    (rt.tunnel_v4_dst &&
+	     nla_put_be32(msg, IPV8_ATTR_TUNNEL_V4, rt.tunnel_v4_dst))) {
+		genlmsg_cancel(msg, hdr);
+		nlmsg_free(msg);
+		return -EMSGSIZE;
+	}
+
+	genlmsg_end(msg, hdr);
+	return genlmsg_unicast(genl_info_net(info), msg, info->snd_portid);
+}
+
 static int ipv8_stat_get(struct sk_buff *skb, struct genl_info *info)
 {
 	static const struct {
@@ -363,6 +416,9 @@ static const struct genl_ops ipv8_ops[] = {
 		.cmd = IPV8_CMD_ROUTE_DEL,
 		.flags = GENL_ADMIN_PERM,
 		.doit = ipv8_route_del,
+	}, {
+		.cmd = IPV8_CMD_ROUTE_GET,
+		.doit = ipv8_route_get,
 	}, {
 		.cmd = IPV8_CMD_STAT_GET,
 		.doit = ipv8_stat_get,

@@ -135,6 +135,8 @@ int ipv8_addr_del(const struct net *net, __be32 rn, __be32 la, u8 prefix_len,
 		  int ifindex);
 bool ipv8_addr_is_local(const struct net *net, __be32 rn, __be32 la,
 			int ifindex);
+bool ipv8_addr_pick_src(const struct net *net, __be32 *rn_out, __be32 *la_out,
+			int ifindex);
 int ipv8_addr_get_at(const struct net *net, unsigned int index,
 		     struct ipv8_ifaddr *out);
 void ipv8_addr_flush_net(const struct net *net);

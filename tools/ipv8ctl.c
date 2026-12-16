@@ -28,6 +28,7 @@ static void usage(void)
 		"  ipv8ctl route add <RN-LA[/len]> [dev <ifname>] [mode native|vrf]\n"
 		"                  [via4 <ipv4>]\n"
 		"  ipv8ctl route del <RN-LA[/len]>\n"
+		"  ipv8ctl route get <RN-LA>\n"
 		"  ipv8ctl route list\n"
 		"  ipv8ctl neigh add <RN-LA> lladdr <aa:bb:cc:dd:ee:ff> [dev <ifname>]\n"
 		"  ipv8ctl neigh del <RN-LA> [dev <ifname>]\n"
@@ -428,6 +429,7 @@ struct route_row {
 	uint32_t fwd_mode;
 	uint32_t ifindex;
 	uint32_t tunnel_v4;
+	uint32_t gw_la;
 };
 
 static void route_attr_cb(uint16_t type, const void *data, size_t len, void *ctx)
@@ -457,9 +459,64 @@ static void route_attr_cb(uint16_t type, const void *data, size_t len, void *ctx
 	case IPV8_ATTR_TUNNEL_V4:
 		r->tunnel_v4 = v;
 		break;
+	case IPV8_ATTR_SRC:
+		r->gw_la = v;
+		break;
 	default:
 		break;
 	}
+}
+
+/* Resolve the FIB entry matching <RN-LA> and print it. */
+static int cmd_route_get(int fd, uint16_t fam, int argc, char **argv)
+{
+	char buf[NL_BUF];
+	struct nlmsghdr *n;
+	struct ipv8_parsed p;
+	struct route_row row;
+	char loc_str[64], v4buf[INET_ADDRSTRLEN];
+	ssize_t len;
+
+	if (argc != 1 || !ipv8_prefix_parse(argv[0], &p)) {
+		fprintf(stderr, "ipv8ctl: invalid locator '%s'\n",
+			argc > 0 ? argv[0] : "");
+		return -1;
+	}
+
+	n = msg_init(buf, fam, IPV8_CMD_ROUTE_GET);
+	add_be32(n, IPV8_ATTR_RN, p.rn);
+	add_be32(n, IPV8_ATTR_LA, p.la);
+	if (nl_send(fd, n))
+		return -1;
+	len = nl_recv(fd, n->nlmsg_seq, buf, sizeof(buf));
+	if (len < 0)
+		return -1;
+
+	memset(&row, 0, sizeof(row));
+	nl_for_each_attr(buf, (size_t)len, route_attr_cb, &row);
+	if (row.rn == 0 && row.la == 0) {
+		fprintf(stderr, "ipv8ctl: no route for %s\n", argv[0]);
+		return -1;
+	}
+
+	ipv8_prefix_format(loc_str, sizeof(loc_str), row.rn, row.la,
+			   (uint8_t)row.prefix_len);
+	printf("route:     %s\n", loc_str);
+	printf("rn:        0x%08x\n", row.rn);
+	printf("la:        0x%08x\n", row.la);
+	printf("prefix:    %u\n", row.prefix_len);
+	printf("mode:      %s\n",
+	       row.fwd_mode == IPV8_FWD_VRF ? "vrf" : "native");
+	printf("ifindex:   %u\n", row.ifindex);
+	if (row.gw_la != 0) {
+		inet_ntop(AF_INET, &row.gw_la, v4buf, sizeof(v4buf));
+		printf("gw:        %s\n", v4buf);
+	}
+	if (row.tunnel_v4 != 0) {
+		inet_ntop(AF_INET, &row.tunnel_v4, v4buf, sizeof(v4buf));
+		printf("via4:      %s\n", v4buf);
+	}
+	return 0;
 }
 
 static int cmd_route_list(int fd, uint16_t fam)
@@ -963,6 +1020,8 @@ int main(int argc, char **argv)
 		rc = cmd_route_add(fd, (uint16_t)fam, argc - 3, argv + 3);
 	else if (!strcmp(argv[1], "route") && argc >= 3 && !strcmp(argv[2], "del"))
 		rc = cmd_route_del(fd, (uint16_t)fam, argc - 3, argv + 3);
+	else if (!strcmp(argv[1], "route") && argc >= 3 && !strcmp(argv[2], "get"))
+		rc = cmd_route_get(fd, (uint16_t)fam, argc - 3, argv + 3);
 	else if (!strcmp(argv[1], "route") && argc >= 3 && !strcmp(argv[2], "list"))
 		rc = cmd_route_list(fd, (uint16_t)fam);
 	else if (!strcmp(argv[1], "neigh") && argc >= 4 && !strcmp(argv[2], "add"))
