@@ -74,6 +74,22 @@ int ipv8_strip_shim_v4(struct sk_buff *skb)
 	return 0;
 }
 
+struct ipv8_oif_frag_ctx {
+	int oif;
+	__be32 daddr_rn;
+	__be32 daddr_la;
+	bool scrub;
+};
+
+static int ipv8_dev_frag_xmit_cb(struct net *net, struct sk_buff *skb,
+				 void *arg)
+{
+	const struct ipv8_oif_frag_ctx *ctx = arg;
+
+	return ipv8_dev_xmit_oif(net, skb, ctx->oif, ctx->daddr_rn,
+				 ctx->daddr_la, ctx->scrub);
+}
+
 /*
  * Forward @skb out of @oif, stamping the neighbor cache link-layer address into
  * the L2 header when one is known (ARP8-style resolution).  Always consumes
@@ -100,9 +116,33 @@ int ipv8_dev_xmit_oif(struct net *net, struct sk_buff *skb, int oif,
 		return -ENODEV;
 	}
 	if (skb->len > out->mtu) {
+		unsigned int out_mtu = out->mtu;
+		const struct iphdr *ip4;
+
 		rcu_read_unlock();
-		kfree_skb(skb);
-		return -EMSGSIZE;
+		if (pskb_may_pull(skb, IPV8_MIN_HDR_LEN)) {
+			ip4 = ipv8_inner_ip4(skb);
+			if (ip4->frag_off & htons(IP_DF)) {
+				unsigned int inner_mtu = out_mtu > IPV8_SHIM_LEN ?
+					out_mtu - IPV8_SHIM_LEN : 68u;
+
+				ipv8_icmp_send_frag_needed(net, skb,
+							   htons((u16)inner_mtu));
+				kfree_skb(skb);
+				return -EMSGSIZE;
+			}
+		}
+		{
+			struct ipv8_oif_frag_ctx ctx = {
+				.oif = oif,
+				.daddr_rn = daddr_rn,
+				.daddr_la = daddr_la,
+				.scrub = scrub,
+			};
+
+			return ipv8_fragment_xmit(net, skb, out_mtu,
+						  ipv8_dev_frag_xmit_cb, &ctx);
+		}
 	}
 	if (out->addr_len == ETH_ALEN) {
 		if (!ipv8_neigh_get_one(net, daddr_rn, daddr_la, oif, &neigh)) {

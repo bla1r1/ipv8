@@ -51,6 +51,14 @@ static struct net_protocol ipv8_ip4_protocol = {
 	.no_policy	= 1,
 };
 
+static int ipv8_tunnel_frag_xmit_cb(struct net *net, struct sk_buff *skb,
+				    void *arg)
+{
+	__be32 dst_v4 = *(__be32 *)arg;
+
+	return ipv8_tunnel_xmit(net, skb, dst_v4);
+}
+
 /*
  * Encapsulation: wrap an IPv8 packet in a plain IPv4 header via the kernel's
  * iptunnel_xmit() helper (which scrubs skb/IPCB, sets dst, and calls ip_local_out).
@@ -60,6 +68,7 @@ int ipv8_tunnel_xmit(struct net *net, struct sk_buff *skb, __be32 dst_v4)
 {
 	struct flowi4 fl4 = { };
 	struct rtable *rt;
+	unsigned int outer_mtu, inner_limit;
 	int err;
 
 	fl4.daddr = dst_v4;
@@ -70,6 +79,30 @@ int ipv8_tunnel_xmit(struct net *net, struct sk_buff *skb, __be32 dst_v4)
 		err = PTR_ERR(rt);
 		kfree_skb(skb);
 		return err;
+	}
+
+	outer_mtu = dst_mtu(&rt->dst);
+	inner_limit = outer_mtu > sizeof(struct iphdr) ?
+		outer_mtu - sizeof(struct iphdr) : 0;
+
+	if (inner_limit && skb->len > inner_limit) {
+		ip_rt_put(rt);
+		if (pskb_may_pull(skb, IPV8_MIN_HDR_LEN)) {
+			const struct iphdr *ip4 = ipv8_inner_ip4(skb);
+
+			if (ip4->frag_off & htons(IP_DF)) {
+				unsigned int inner_mtu =
+					inner_limit > IPV8_SHIM_LEN ?
+					inner_limit - IPV8_SHIM_LEN : 68u;
+
+				ipv8_icmp_send_frag_needed(net, skb,
+							   htons((u16)inner_mtu));
+				kfree_skb(skb);
+				return -EMSGSIZE;
+			}
+		}
+		return ipv8_fragment_xmit(net, skb, inner_limit,
+					  ipv8_tunnel_frag_xmit_cb, &dst_v4);
 	}
 
 	err = skb_cow_head(skb, sizeof(struct iphdr) + LL_MAX_HEADER);

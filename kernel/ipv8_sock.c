@@ -8,6 +8,7 @@
 #include <linux/netdevice.h>
 #include <linux/capability.h>
 #include <linux/rcupdate.h>
+#include <linux/netfilter.h>
 #include <net/checksum.h>
 #include <net/net_namespace.h>
 #include <uapi/linux/ipv8.h>
@@ -67,8 +68,39 @@ bool ipv8_sock_addr_local_ok(struct net *net, __be32 rn, __be32 la)
 	return local;
 }
 
-int ipv8_sock_xmit_skb(struct net *net, struct sk_buff *skb, __be32 drn,
-		       u8 mode, int oif, __be32 tun, __be32 nexthop_la)
+static int ipv8_local_out_finish(struct net *net, struct sock *sk,
+				 struct sk_buff *skb)
+{
+	const struct ipv8_shim *shim;
+	const struct iphdr *ip4;
+	struct ipv8_route *rt;
+	u8 mode;
+	int oif;
+	__be32 drn, tun, nexthop_la;
+
+	skb_reset_network_header(skb);
+	shim = ipv8_shim_hdr(skb);
+	ip4 = ipv8_inner_ip4(skb);
+	drn = shim->daddr_rn;
+
+	rcu_read_lock();
+	rt = ipv8_fib_lookup(net, drn, ip4->daddr);
+	if (!rt) {
+		rcu_read_unlock();
+		kfree_skb(skb);
+		return -ENETUNREACH;
+	}
+	mode = rt->fwd_mode;
+	oif = rt->oif;
+	tun = rt->tunnel_v4_dst;
+	nexthop_la = rt->gw_la ? rt->gw_la : ip4->daddr;
+	rcu_read_unlock();
+
+	return ipv8_sock_xmit_finish(net, skb, drn, mode, oif, tun, nexthop_la);
+}
+
+int ipv8_sock_xmit_finish(struct net *net, struct sk_buff *skb, __be32 drn,
+			  u8 mode, int oif, __be32 tun, __be32 nexthop_la)
 {
 	atomic64_inc(&ipv8_net_stats(net)->tx_packets);
 	atomic64_add(skb->len, &ipv8_net_stats(net)->tx_bytes);
@@ -95,6 +127,33 @@ int ipv8_sock_xmit_skb(struct net *net, struct sk_buff *skb, __be32 drn,
 	}
 	ipv8_rcv_skb(skb);
 	return 0;
+}
+
+int ipv8_sock_xmit_skb(struct net *net, struct sk_buff *skb, __be32 drn,
+		       u8 mode, int oif, __be32 tun, __be32 nexthop_la)
+{
+	struct net_device *out = NULL;
+	int err;
+
+	(void)drn;
+	(void)mode;
+	(void)tun;
+	(void)nexthop_la;
+
+	if (oif > 0) {
+		rcu_read_lock();
+		out = dev_get_by_index_rcu(net, oif);
+		if (out)
+			dev_hold(out);
+		rcu_read_unlock();
+	}
+
+	skb_set_network_header(skb, IPV8_SHIM_LEN);
+	err = NF_HOOK(NFPROTO_IPV4, NF_INET_LOCAL_OUT, net, skb->sk, skb,
+		      NULL, out, ipv8_local_out_finish);
+	if (out)
+		dev_put(out);
+	return err;
 }
 
 static bool ipv8_busy_locked(struct sock *sk, __be16 port, __be32 rn, __be32 la)
@@ -541,16 +600,69 @@ static void ipv8_raw_deliver(struct net *net, struct sk_buff *skb,
 	spin_unlock_bh(&ipv8_sock_lock);
 }
 
+static int ipv8_udp_local_in_finish(struct net *net, struct sock *sk_unused,
+				    struct sk_buff *skb)
+{
+	const struct ipv8_shim *shim;
+	const struct iphdr *ip4;
+	struct udphdr *uh;
+	struct ipv8_sock *isk;
+	struct sock *sk = NULL;
+	unsigned int hlen;
+	int err;
+
+	(void)sk_unused;
+	skb_reset_network_header(skb);
+	shim = ipv8_shim_hdr(skb);
+	ip4 = ipv8_inner_ip4(skb);
+	hlen = IPV8_SHIM_LEN + ip4->ihl * 4;
+	uh = (struct udphdr *)(skb->data + hlen);
+
+	spin_lock_bh(&ipv8_sock_lock);
+	isk = ipv8_sock_find(net, uh->dest, shim->daddr_rn, ip4->daddr,
+			     shim->saddr_rn, ip4->saddr, uh->source);
+	if (isk && !isk->bind_rn && !isk->bind_la && ipv8_addr_count(net) > 0) {
+		bool local;
+
+		rcu_read_lock();
+		local = ipv8_addr_is_local(net, shim->daddr_rn, ip4->daddr, -1);
+		rcu_read_unlock();
+		if (!local)
+			isk = NULL;
+	}
+	if (isk) {
+		struct ipv8_skb_cb *cb = IPV8_CB(skb);
+
+		cb->saddr_rn = shim->saddr_rn;
+		cb->saddr_la = ip4->saddr;
+		cb->sport = uh->source;
+		sk = &isk->sk;
+		sock_hold(sk);
+	}
+	spin_unlock_bh(&ipv8_sock_lock);
+
+	if (!sk) {
+		kfree_skb(skb);
+		return 0;
+	}
+
+	skb_pull(skb, hlen + sizeof(*uh));
+	skb_dst_drop(skb);
+	err = sock_queue_rcv_skb(sk, skb);
+	if (err)
+		kfree_skb(skb);
+	sock_put(sk);
+	return 0;
+}
+
 int ipv8_sock_rcv(struct net *net, struct sk_buff *skb,
 		  const struct ipv8_shim *shim, const struct iphdr *ip4,
 		  unsigned int hlen)
 {
 	struct udphdr *uh;
 	struct ipv8_sock *isk;
-	struct sock *sk;
 	unsigned int ulen;
-	bool local;
-	int err;
+	bool local, matched;
 
 	ipv8_raw_deliver(net, skb, shim, ip4);
 
@@ -575,43 +687,21 @@ int ipv8_sock_rcv(struct net *net, struct sk_buff *skb,
 	spin_lock_bh(&ipv8_sock_lock);
 	isk = ipv8_sock_find(net, uh->dest, shim->daddr_rn, ip4->daddr,
 			     shim->saddr_rn, ip4->saddr, uh->source);
-	if (isk) {
-		struct ipv8_skb_cb *cb = IPV8_CB(skb);
-
-		/*
-		 * A wildcard socket (no rn/la bound) must not receive transit
-		 * packets addressed to a locator this host does not own.
-		 */
-		if (!isk->bind_rn && !isk->bind_la && ipv8_addr_count(net) > 0) {
-			rcu_read_lock();
-			local = ipv8_addr_is_local(net, shim->daddr_rn,
-						   ip4->daddr, -1);
-			rcu_read_unlock();
-			if (!local)
-				isk = NULL;
-		}
-		if (isk) {
-			cb->saddr_rn = shim->saddr_rn;
-			cb->saddr_la = ip4->saddr;
-			cb->sport = uh->source;
-			sk = &isk->sk;
-			sock_hold(sk);
-		} else {
-			sk = NULL;
-		}
-	} else {
-		sk = NULL;
+	if (isk && !isk->bind_rn && !isk->bind_la && ipv8_addr_count(net) > 0) {
+		rcu_read_lock();
+		local = ipv8_addr_is_local(net, shim->daddr_rn, ip4->daddr, -1);
+		rcu_read_unlock();
+		if (!local)
+			isk = NULL;
 	}
+	matched = (isk != NULL);
 	spin_unlock_bh(&ipv8_sock_lock);
-	if (!sk)
+	if (!matched)
 		return 1;
 
-	skb_pull(skb, hlen + sizeof(*uh));
-	skb_dst_drop(skb);
-	err = sock_queue_rcv_skb(sk, skb);
-	if (err)
-		kfree_skb(skb);
-	sock_put(sk);
+	skb_set_network_header(skb, IPV8_SHIM_LEN);
+	NF_HOOK(NFPROTO_IPV4, NF_INET_LOCAL_IN, net, NULL, skb, skb->dev, NULL,
+		ipv8_udp_local_in_finish);
 	return 0;
 }
 

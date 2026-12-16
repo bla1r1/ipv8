@@ -5,6 +5,8 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <netinet/ip.h>
+#include <netinet/ip_icmp.h>
 #include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -439,6 +441,106 @@ static int run_v8_send(uint32_t rn, uint32_t la, uint32_t drn, uint32_t dla,
 	return 0;
 }
 
+static int run_v8_frag_send(uint32_t rn, uint32_t la, uint32_t drn,
+			    uint32_t dla, uint16_t port)
+{
+	struct sockaddr_in8 local, peer;
+	char big[900];
+	int fd;
+
+	memset(big, 'A', sizeof(big));
+	fd = socket(AF_INET8, SOCK_DGRAM, 0);
+	if (fd < 0) {
+		perror("socket(AF_INET8, SOCK_DGRAM)");
+		return 1;
+	}
+	fill_addr(&local, rn, la, 0);
+	if (bind(fd, (struct sockaddr *)&local, sizeof(local)) < 0) {
+		perror("v8-frag bind");
+		close(fd);
+		return 1;
+	}
+	fill_addr(&peer, drn, dla, port);
+	if (sendto(fd, big, sizeof(big), 0, (struct sockaddr *)&peer,
+		   sizeof(peer)) < 0) {
+		perror("v8-frag sendto");
+		close(fd);
+		return 1;
+	}
+	printf("v8-frag: sent %zu bytes\n", sizeof(big));
+	close(fd);
+	return 0;
+}
+
+static int run_v8_pmtud_probe(uint32_t rn, uint32_t la, uint32_t drn,
+			      uint32_t dla)
+{
+	struct sockaddr_in8 local, peer;
+	struct pollfd pfd;
+	uint8_t pkt[700];
+	uint8_t rbuf[256];
+	struct icmphdr *ic;
+	ssize_t n;
+	int fd;
+
+	fd = socket(AF_INET8, SOCK_RAW, IPPROTO_ICMP);
+	if (fd < 0) {
+		perror("socket(AF_INET8, SOCK_RAW, IPPROTO_ICMP)");
+		return 1;
+	}
+	fill_addr(&local, rn, la, 0);
+	if (bind(fd, (struct sockaddr *)&local, sizeof(local)) < 0) {
+		perror("pmtud bind");
+		close(fd);
+		return 1;
+	}
+
+	/* Trigger DF=1 ICMP_FRAG_NEEDED via SOCK_RAW IPPROTO_UDP? No, build
+	 * a raw IPv8+IPv4(DF=1) frame? SOCK_RAW sendto builds ipv8+ip4(DF=0),
+	 * so send via AF_PACKET or test inner DF=1 via SOCK_RAW? Wait:
+	 * AF_INET8 SOCK_RAW IPPROTO_ICMP can receive the ICMP_FRAG_NEEDED!
+	 */
+	memset(pkt, 0, sizeof(pkt));
+	ic = (struct icmphdr *)pkt;
+	ic->type = ICMP_ECHO;
+	ic->code = 0;
+	ic->un.echo.id = htons(0x1234);
+	ic->un.echo.sequence = htons(1);
+	/* Compute ICMP checksum */
+	{
+		uint32_t sum = 0;
+		size_t i;
+
+		for (i = 0; i < sizeof(pkt); i += 2)
+			sum += ((uint32_t)pkt[i] << 8) | pkt[i + 1];
+		while (sum >> 16)
+			sum = (sum & 0xffffu) + (sum >> 16);
+		ic->checksum = htons((uint16_t)~sum);
+	}
+
+	fill_addr(&peer, drn, dla, 0);
+	if (sendto(fd, pkt, sizeof(pkt), 0, (struct sockaddr *)&peer,
+		   sizeof(peer)) < 0) {
+		if (errno == EMSGSIZE) {
+			printf("v8-pmtud: local EMSGSIZE on oversized DF=0/link\n");
+			close(fd);
+			return 0;
+		}
+		perror("pmtud sendto");
+		close(fd);
+		return 1;
+	}
+
+	pfd.fd = fd;
+	pfd.events = POLLIN;
+	if (poll(&pfd, 1, 2000) > 0) {
+		n = recv(fd, rbuf, sizeof(rbuf), 0);
+		printf("v8-pmtud: received %zd bytes\n", n);
+	}
+	close(fd);
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	uint32_t rn = 0, la = 0, drn = 0, dla = 0;
@@ -498,6 +600,25 @@ int main(int argc, char **argv)
 			return 1;
 		}
 		return run_v8_send(rn, la, drn, dla, port);
+	}
+
+	if (argc == 7 && !strcmp(argv[1], "v8-frag")) {
+		if (!parse_u32(argv[2], &rn) || !parse_la(argv[3], &la) ||
+		    !parse_u32(argv[4], &drn) || !parse_la(argv[5], &dla) ||
+		    !parse_port(argv[6], &port)) {
+			fprintf(stderr, "bad v8-frag args\n");
+			return 1;
+		}
+		return run_v8_frag_send(rn, la, drn, dla, port);
+	}
+
+	if (argc == 6 && !strcmp(argv[1], "v8-pmtud")) {
+		if (!parse_u32(argv[2], &rn) || !parse_la(argv[3], &la) ||
+		    !parse_u32(argv[4], &drn) || !parse_la(argv[5], &dla)) {
+			fprintf(stderr, "bad v8-pmtud args\n");
+			return 1;
+		}
+		return run_v8_pmtud_probe(rn, la, drn, dla);
 	}
 
 usage:

@@ -228,6 +228,19 @@ wait "$ARP8_SRV_PID" || fail "arp8 server"
 /sbin/ip netns exec natA ipv8ctl addr del 64512-10.0.0.1/24 dev natv0 || fail "arp8 addr del A"
 /sbin/ip netns exec natB ipv8ctl addr del 64513-10.0.0.2/24 dev natv1 || fail "arp8 addr del B"
 
+echo "=== Fragmentation test (mtu 500, 900B UDP payload -> >= 2 fragments) ==="
+/sbin/ip netns exec natA /sbin/ip link set dev natv0 mtu 500 || fail "natv0 mtu 500"
+/sbin/ip netns exec natB /sbin/ip link set dev natv1 mtu 500 || fail "natv1 mtu 500"
+/sbin/ip netns exec natA ipv8ctl neigh add 64513-10.0.0.2 lladdr 02:aa:bb:00:00:02 dev natv0 || fail "frag neigh A"
+/sbin/ip netns exec natA ipv8ctl route add 64513-10.0.0.2/32 dev natv0 mode native || fail "frag route A"
+BEFORE_RX="$(/sbin/ip netns exec natB ipv8ctl stats | awk '$1 == "rx_packets:" { print $2 }')"
+/sbin/ip netns exec natA test_vm_e2e v8-frag 64512 10.0.0.1 64513 10.0.0.2 8891 || fail "v8-frag"
+sleep 1
+AFTER_RX="$(/sbin/ip netns exec natB ipv8ctl stats | awk '$1 == "rx_packets:" { print $2 }')"
+FRAG_DELTA=$((AFTER_RX - BEFORE_RX))
+echo "natB received $FRAG_DELTA IPv8 fragments"
+[ "$FRAG_DELTA" -ge 2 ] || fail "expected >= 2 fragments, got $FRAG_DELTA"
+
 /sbin/ip netns del natA || fail "netns del natA"
 /sbin/ip netns del natB || fail "netns del natB"
 

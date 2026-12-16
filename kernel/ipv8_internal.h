@@ -180,6 +180,10 @@ void ipv8_genl_exit(void);
 /* kernel/ipv8_main.c */
 int ipv8_rcv_skb(struct sk_buff *skb);
 int ipv8_vrf_forward(struct sk_buff *skb, __be32 daddr_rn, int oif);
+int ipv8_fragment_xmit(struct net *net, struct sk_buff *skb,
+		       unsigned int link_mtu,
+		       int (*xmit_fn)(struct net *, struct sk_buff *, void *),
+		       void *ctx);
 
 /* Shim + inner IPv4 header helpers (draft-thain-ipv8-04). */
 static inline struct ipv8_shim *ipv8_shim_hdr(const struct sk_buff *skb)
@@ -248,6 +252,8 @@ void ipv8_icmp_send_error(struct net *net, struct sk_buff *orig_skb,
 			  const struct ipv8_shim *orig_shim,
 			  const struct iphdr *orig_ip4,
 			  unsigned int orig_hlen, u8 type, u8 code);
+void ipv8_icmp_send_frag_needed(struct net *net, struct sk_buff *orig_skb,
+				__be16 mtu_be);
 int ipv8_icmp_rcv(struct net *net, struct sk_buff *skb,
 		  const struct ipv8_shim *shim, const struct iphdr *ip4,
 		  unsigned int hlen);
@@ -263,6 +269,8 @@ __sum16 ipv8_l4_csum(__be32 srn, __be32 sla, __be32 drn, __be32 dla,
 		     unsigned int off);
 int ipv8_sock_xmit_skb(struct net *net, struct sk_buff *skb, __be32 drn,
 		       u8 mode, int oif, __be32 tun, __be32 nexthop_la);
+int ipv8_sock_xmit_finish(struct net *net, struct sk_buff *skb, __be32 drn,
+			  u8 mode, int oif, __be32 tun, __be32 nexthop_la);
 bool ipv8_sock_addr_local_ok(struct net *net, __be32 rn, __be32 la);
 
 /* kernel/ipv8_tcp.c */

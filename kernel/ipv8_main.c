@@ -8,6 +8,7 @@
 #include <linux/icmp.h>
 #include <net/ip.h>
 #include <linux/if_ether.h>
+#include <linux/netfilter.h>
 #include <uapi/linux/ipv8.h>
 #include "ipv8_internal.h"
 
@@ -113,17 +114,169 @@ int ipv8_vrf_forward(struct sk_buff *skb, __be32 daddr_rn, int oif)
 	return NET_RX_SUCCESS;
 }
 
+int ipv8_fragment_xmit(struct net *net, struct sk_buff *skb,
+		       unsigned int link_mtu,
+		       int (*xmit_fn)(struct net *, struct sk_buff *, void *),
+		       void *ctx)
+{
+	const struct ipv8_shim *shim;
+	const struct iphdr *ip4;
+	unsigned int ip4_len, hlen, payload_len, max_data, off = 0;
+	u16 orig_off_bytes;
+	bool orig_mf;
+
+	if (!pskb_may_pull(skb, IPV8_MIN_HDR_LEN)) {
+		kfree_skb(skb);
+		return -EINVAL;
+	}
+	shim = ipv8_shim_hdr(skb);
+	ip4 = ipv8_inner_ip4(skb);
+	ip4_len = ip4->ihl * 4;
+	hlen = IPV8_SHIM_LEN + ip4_len;
+	if (ip4->version != 4 || ip4->ihl < 5 || skb->len <= hlen ||
+	    link_mtu < IPV8_MIN_HDR_LEN + 8) {
+		kfree_skb(skb);
+		return -EMSGSIZE;
+	}
+
+	max_data = (link_mtu - IPV8_MIN_HDR_LEN) & ~7u;
+	if (max_data < 8) {
+		kfree_skb(skb);
+		return -EMSGSIZE;
+	}
+
+	payload_len = skb->len - hlen;
+	orig_off_bytes = (u16)((ntohs(ip4->frag_off) & IP_OFFSET) << 3);
+	orig_mf = (ip4->frag_off & htons(IP_MF)) != 0;
+
+	while (off < payload_len) {
+		unsigned int frag_len = payload_len - off;
+		bool more = orig_mf;
+		struct sk_buff *nskb;
+		struct iphdr *fip4;
+		u16 foff;
+		int err;
+
+		if (frag_len > max_data) {
+			frag_len = max_data;
+			more = true;
+		}
+
+		nskb = alloc_skb(LL_MAX_HEADER + sizeof(struct iphdr) +
+				 IPV8_MIN_HDR_LEN + frag_len, GFP_ATOMIC);
+		if (!nskb) {
+			kfree_skb(skb);
+			return -ENOMEM;
+		}
+		skb_reserve(nskb, LL_MAX_HEADER + sizeof(struct iphdr));
+		nskb->protocol = htons(ETH_P_IPV8);
+
+		memcpy(skb_put(nskb, IPV8_SHIM_LEN), shim, IPV8_SHIM_LEN);
+		fip4 = (struct iphdr *)skb_put(nskb, IPV8_MIN_IP4_LEN);
+		memcpy(fip4, ip4, IPV8_MIN_IP4_LEN);
+		fip4->ihl = 5;
+		fip4->tot_len = htons((u16)(IPV8_MIN_IP4_LEN + frag_len));
+		foff = (u16)((orig_off_bytes + off) >> 3);
+		fip4->frag_off = htons(foff | (more ? IP_MF : 0));
+		ip_send_check(fip4);
+
+		if (skb_copy_bits(skb, hlen + off, skb_put(nskb, frag_len),
+				  frag_len)) {
+			kfree_skb(nskb);
+			kfree_skb(skb);
+			return -EFAULT;
+		}
+
+		err = xmit_fn(net, nskb, ctx);
+		if (err < 0) {
+			kfree_skb(skb);
+			return err;
+		}
+		off += frag_len;
+	}
+
+	kfree_skb(skb);
+	return 0;
+}
+
+static int ipv8_forward_finish(struct net *net, struct sock *sk,
+			       struct sk_buff *skb)
+{
+	struct ipv8_shim *shim;
+	struct iphdr *ip4;
+	struct ipv8_route *rt;
+	unsigned int hlen;
+	u8 fwd_mode;
+	int oif;
+	__be32 nexthop_la, tunnel_v4_dst;
+
+	skb_reset_network_header(skb);
+	shim = ipv8_shim_hdr(skb);
+	ip4 = ipv8_inner_ip4(skb);
+	hlen = IPV8_SHIM_LEN + ip4->ihl * 4;
+
+	rcu_read_lock();
+	rt = ipv8_fib_lookup(net, shim->daddr_rn, ip4->daddr);
+	if (!rt) {
+		rcu_read_unlock();
+		kfree_skb(skb);
+		return NET_RX_DROP;
+	}
+	fwd_mode = rt->fwd_mode;
+	oif = rt->oif;
+	tunnel_v4_dst = rt->tunnel_v4_dst;
+	nexthop_la = rt->gw_la ? rt->gw_la : ip4->daddr;
+	rcu_read_unlock();
+
+	if (fwd_mode == IPV8_FWD_VRF)
+		return ipv8_vrf_forward(skb, shim->daddr_rn, oif);
+
+	if (unlikely(skb_ensure_writable(skb, hlen))) {
+		atomic64_inc(&ipv8_net_stats(net)->rx_dropped);
+		kfree_skb(skb);
+		return NET_RX_DROP;
+	}
+	shim = ipv8_shim_hdr(skb);
+	ip4 = ipv8_inner_ip4(skb);
+	ip4->ttl--;
+	ip_send_check(ip4);
+
+	atomic64_inc(&ipv8_net_stats(net)->fwd_packets);
+
+	if (tunnel_v4_dst) {
+		if (skb->len > 0xFFFFu - sizeof(struct iphdr)) {
+			atomic64_inc(&ipv8_net_stats(net)->rx_dropped);
+			kfree_skb(skb);
+			return NET_RX_DROP;
+		}
+		ipv8_tunnel_xmit(net, skb, tunnel_v4_dst);
+		return NET_RX_SUCCESS;
+	}
+
+	if (oif > 0) {
+		if (ipv8_dev_xmit_oif(net, skb, oif, shim->daddr_rn,
+				      nexthop_la, true) < 0) {
+			atomic64_inc(&ipv8_net_stats(net)->rx_dropped);
+			return NET_RX_DROP;
+		}
+		return NET_RX_SUCCESS;
+	}
+
+	atomic64_inc(&ipv8_net_stats(net)->rx_dropped);
+	kfree_skb(skb);
+	return NET_RX_DROP;
+}
+
 int ipv8_rcv_skb(struct sk_buff *skb)
 {
 	struct net *net;
 	struct ipv8_shim *shim;
 	struct iphdr *ip4;
 	struct ipv8_route *rt;
+	struct net_device *out_dev = NULL;
 	unsigned int hlen, ip4_len, tot_len;
-	u8 fwd_mode;
+	bool is_frag;
 	int oif;
-	__be32 nexthop_la;
-	__be32 tunnel_v4_dst;
 
 	skb = skb_share_check(skb, GFP_ATOMIC);
 	if (!skb)
@@ -167,9 +320,7 @@ int ipv8_rcv_skb(struct sk_buff *skb)
 	if (unlikely(ip_fast_csum((const void *)ip4, ip4->ihl) != 0))
 		goto drop;
 
-	/* Drop unreassembled IPv4 fragments rather than delivering partial L4. */
-	if (unlikely(ip4->frag_off & htons(IP_MF | IP_OFFSET)))
-		goto drop;
+	is_frag = (ip4->frag_off & htons(IP_MF | IP_OFFSET)) != 0;
 
 	/* Section 7.7 rule 0: reserved system/masking RNs (224.x, 255.x) drop. */
 	if (unlikely(ipv8_rn_is_drop(shim->saddr_rn) ||
@@ -185,25 +336,27 @@ int ipv8_rcv_skb(struct sk_buff *skb)
 		return ipv8_v4_fallback(skb);
 	}
 
-	if (ipv8_sock_rcv(net, skb, shim, ip4, hlen) == 0)
-		return NET_RX_SUCCESS;
+	if (!is_frag) {
+		if (ipv8_sock_rcv(net, skb, shim, ip4, hlen) == 0)
+			return NET_RX_SUCCESS;
 
-	/* ipv8_sock_rcv() may have pulled/linearized the skb. */
-	shim = ipv8_shim_hdr(skb);
-	ip4 = ipv8_inner_ip4(skb);
+		/* ipv8_sock_rcv() may have pulled/linearized the skb. */
+		shim = ipv8_shim_hdr(skb);
+		ip4 = ipv8_inner_ip4(skb);
 
-	if (ipv8_icmp_rcv(net, skb, shim, ip4, hlen) == 0)
-		return NET_RX_SUCCESS;
+		if (ipv8_icmp_rcv(net, skb, shim, ip4, hlen) == 0)
+			return NET_RX_SUCCESS;
 
-	/* ipv8_icmp_rcv() may have pulled/linearized the skb. */
-	shim = ipv8_shim_hdr(skb);
-	ip4 = ipv8_inner_ip4(skb);
+		/* ipv8_icmp_rcv() may have pulled/linearized the skb. */
+		shim = ipv8_shim_hdr(skb);
+		ip4 = ipv8_inner_ip4(skb);
+	}
 
 	/* Packets addressed to our own local locator must not be forwarded. */
 	rcu_read_lock();
 	if (ipv8_addr_is_local(net, shim->daddr_rn, ip4->daddr, -1)) {
 		rcu_read_unlock();
-		if (skb->pkt_type == PACKET_HOST &&
+		if (!is_frag && skb->pkt_type == PACKET_HOST &&
 		    ip4->protocol != IPPROTO_ICMP)
 			ipv8_icmp_send_error(net, skb, shim, ip4, hlen,
 					     ICMP_DEST_UNREACH,
@@ -233,38 +386,22 @@ int ipv8_rcv_skb(struct sk_buff *skb)
 				     ICMP_DEST_UNREACH, ICMP_NET_UNREACH);
 		goto drop;
 	}
-	fwd_mode = rt->fwd_mode;
 	oif = rt->oif;
-	tunnel_v4_dst = rt->tunnel_v4_dst;
-	nexthop_la = rt->gw_la ? rt->gw_la : ip4->daddr;
+	if (oif > 0) {
+		out_dev = dev_get_by_index_rcu(net, oif);
+		if (out_dev)
+			dev_hold(out_dev);
+	}
 	rcu_read_unlock();
 
-	if (fwd_mode == IPV8_FWD_VRF)
-		return ipv8_vrf_forward(skb, shim->daddr_rn, oif);
-
-	if (unlikely(skb_ensure_writable(skb, hlen)))
-		goto drop;
-	shim = ipv8_shim_hdr(skb);
-	ip4 = ipv8_inner_ip4(skb);
-	ip4->ttl--;
-	ip_send_check(ip4);
-
-	atomic64_inc(&ipv8_net_stats(net)->fwd_packets);
-
-	if (tunnel_v4_dst) {
-		if (skb->len > 0xFFFFu - sizeof(struct iphdr))
-			goto drop;
-		ipv8_tunnel_xmit(net, skb, tunnel_v4_dst);
-		return NET_RX_SUCCESS;
-	}
-
-	if (oif > 0) {
-		if (ipv8_dev_xmit_oif(net, skb, oif, shim->daddr_rn,
-				      nexthop_la, true) < 0) {
-			atomic64_inc(&ipv8_net_stats(net)->rx_dropped);
-			return NET_RX_DROP;
-		}
-		return NET_RX_SUCCESS;
+	skb_set_network_header(skb, IPV8_SHIM_LEN);
+	{
+		int nf_ret = NF_HOOK(NFPROTO_IPV4, NF_INET_FORWARD, net, NULL,
+				     skb, skb->dev, out_dev,
+				     ipv8_forward_finish);
+		if (out_dev)
+			dev_put(out_dev);
+		return nf_ret;
 	}
 
 	/* No output device: the packet is not for us, drop it. */

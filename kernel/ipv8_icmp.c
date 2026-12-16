@@ -52,10 +52,11 @@ static void ipv8_icmp_xmit(struct net *net, struct sk_buff *nskb,
  */
 static DEFINE_RATELIMIT_STATE(ipv8_icmp_rl, HZ, 20);
 
-void ipv8_icmp_send_error(struct net *net, struct sk_buff *orig_skb,
-			  const struct ipv8_shim *orig_shim,
-			  const struct iphdr *orig_ip4,
-			  unsigned int orig_hlen, u8 type, u8 code)
+static void ipv8_icmp_send_error_mtu(struct net *net, struct sk_buff *orig_skb,
+				     const struct ipv8_shim *orig_shim,
+				     const struct iphdr *orig_ip4,
+				     unsigned int orig_hlen, u8 type, u8 code,
+				     __be16 mtu_be)
 {
 	struct sk_buff *nskb;
 	struct icmphdr *ic;
@@ -123,6 +124,8 @@ void ipv8_icmp_send_error(struct net *net, struct sk_buff *orig_skb,
 	memset(ic, 0, sizeof(*ic));
 	ic->type = type;
 	ic->code = code;
+	if (type == ICMP_DEST_UNREACH && code == ICMP_FRAG_NEEDED)
+		ic->un.frag.mtu = mtu_be;
 
 	p = skb_put(nskb, quote);
 	if (skb_copy_bits(orig_skb, 0, p, quote)) {
@@ -136,6 +139,37 @@ void ipv8_icmp_send_error(struct net *net, struct sk_buff *orig_skb,
 	atomic64_add(nskb->len, &ipv8_net_stats(net)->tx_bytes);
 
 	ipv8_icmp_xmit(net, nskb, orig_shim->saddr_rn, orig_ip4->saddr);
+}
+
+void ipv8_icmp_send_error(struct net *net, struct sk_buff *orig_skb,
+			  const struct ipv8_shim *orig_shim,
+			  const struct iphdr *orig_ip4,
+			  unsigned int orig_hlen, u8 type, u8 code)
+{
+	ipv8_icmp_send_error_mtu(net, orig_skb, orig_shim, orig_ip4,
+				 orig_hlen, type, code, 0);
+}
+
+void ipv8_icmp_send_frag_needed(struct net *net, struct sk_buff *orig_skb,
+				__be16 mtu_be)
+{
+	const struct ipv8_shim *shim;
+	const struct iphdr *ip4;
+	unsigned int hlen;
+
+	if (!pskb_may_pull(orig_skb, IPV8_MIN_HDR_LEN))
+		return;
+	shim = ipv8_shim_hdr(orig_skb);
+	ip4 = ipv8_inner_ip4(orig_skb);
+	if (ip4->version != 4 || ip4->ihl < 5)
+		return;
+	hlen = IPV8_SHIM_LEN + ip4->ihl * 4;
+	if (!pskb_may_pull(orig_skb, hlen))
+		return;
+	shim = ipv8_shim_hdr(orig_skb);
+	ip4 = ipv8_inner_ip4(orig_skb);
+	ipv8_icmp_send_error_mtu(net, orig_skb, shim, ip4, hlen,
+				 ICMP_DEST_UNREACH, ICMP_FRAG_NEEDED, mtu_be);
 }
 
 /*
