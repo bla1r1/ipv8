@@ -101,7 +101,8 @@ static int set_rcv_timeout(int fd)
 	return setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 }
 
-static int run_server(uint32_t rn, uint32_t la, uint16_t port)
+static int run_server(uint32_t rn, uint32_t la, uint16_t port,
+		      uint32_t exp_rn, uint32_t exp_la)
 {
 	struct sockaddr_in8 local;
 	struct sockaddr_in8 peer;
@@ -142,8 +143,8 @@ static int run_server(uint32_t rn, uint32_t la, uint16_t port)
 		return 1;
 	}
 	if ((size_t)plen != sizeof(peer) || peer.sin8_family != AF_INET8 ||
-	    peer.sin8_rn != htonl((uint32_t)E2E_RN_A) ||
-	    peer.sin8_la != htonl((uint32_t)E2E_LA_A)) {
+	    peer.sin8_rn != htonl(exp_rn) ||
+	    peer.sin8_la != htonl(exp_la)) {
 		fprintf(stderr,
 			"server: unexpected peer fam=%u port=%u rn=%u la=%u\n",
 			(unsigned)peer.sin8_family,
@@ -729,8 +730,10 @@ int main(int argc, char **argv)
 
 	if (argc >= 2 && (!strcmp(argv[1], "server") ||
 			  !strcmp(argv[1], "tcp-server"))) {
+		uint32_t exp_rn = E2E_RN_A, exp_la = E2E_LA_A;
+
 		is_tcp = !strcmp(argv[1], "tcp-server");
-		if (argc != 5)
+		if (is_tcp ? argc != 5 : (argc != 5 && argc != 7))
 			goto usage;
 		if (!parse_u32(argv[2], &rn)) {
 			fprintf(stderr, "bad rn '%s'\n", argv[2]);
@@ -744,8 +747,13 @@ int main(int argc, char **argv)
 			fprintf(stderr, "bad port '%s'\n", argv[4]);
 			return 1;
 		}
+		if (argc == 7 && (!parse_u32(argv[5], &exp_rn) ||
+				  !parse_la(argv[6], &exp_la))) {
+			fprintf(stderr, "bad expected peer\n");
+			return 1;
+		}
 		return is_tcp ? run_tcp_server(rn, la, port) :
-				run_server(rn, la, port);
+				run_server(rn, la, port, exp_rn, exp_la);
 	}
 
 	if (argc >= 2 && (!strcmp(argv[1], "client") ||

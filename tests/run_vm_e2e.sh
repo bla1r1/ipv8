@@ -368,7 +368,33 @@ R2_FWD="$(/sbin/ip netns exec ipv8R2 ipv8ctl stats | awk '$1 == "fwd_packets:" {
 echo "5-node forwarding: ipv8R1 fwd_packets=$R1_FWD, ipv8R2 fwd_packets=$R2_FWD"
 [ "${R1_FWD:-0}" -ge 4 ] && [ "${R2_FWD:-0}" -ge 4 ] || fail "5node fwd_packets"
 
-for ns in clientA ipv8R1 coreV4 ipv8R2 clientB; do
+echo "=== Adding 2nd client (clientA2 = 64514-10.0.0.1, same LA 10.0.0.1, NO NAT!) ==="
+/sbin/ip netns add clientA2 || fail "netns clientA2"
+/sbin/ip link add cA2 type veth peer name r1A2 || fail "veth cA2-r1A2"
+/sbin/ip link set cA2 netns clientA2 && /sbin/ip link set r1A2 netns ipv8R1 || fail "move cA2-r1A2"
+/sbin/ip netns exec clientA2 /sbin/ip link set lo up || fail "clientA2 lo"
+/sbin/ip netns exec clientA2 /sbin/ip link set cA2 up || fail "cA2 up"
+/sbin/ip netns exec ipv8R1 /sbin/ip link set r1A2 up || fail "r1A2 up"
+
+/sbin/ip netns exec clientA2 ipv8ctl addr add 64514-10.0.0.1/24 dev cA2 || fail "cA2 addr"
+/sbin/ip netns exec ipv8R1 ipv8ctl addr add 64514-10.0.0.254/24 dev r1A2 || fail "r1A2 addr"
+/sbin/ip netns exec clientA2 ipv8ctl route add 0-0.0.0.0/0 gw 10.0.0.254 dev cA2 mode native || fail "cA2 def"
+/sbin/ip netns exec ipv8R1 ipv8ctl route add 64514-10.0.0.1/32 dev r1A2 mode native || fail "r1->cA2"
+/sbin/ip netns exec ipv8R2 ipv8ctl route add 64514-10.0.0.1/32 via4 192.168.10.1 mode native || fail "r2->cA2"
+
+/sbin/ip netns exec clientB test_vm_e2e server 64513 10.0.0.2 7003 64514 10.0.0.1 &
+P6_UDP=$!
+sleep 1
+/sbin/ip netns exec clientA2 test_vm_e2e client 64514 10.0.0.1 64513 10.0.0.2 7003 || fail "6node udp clientA2"
+wait "$P6_UDP" || fail "6node udp server"
+
+/sbin/ip netns exec clientB test_vm_e2e tcp-server 64513 10.0.0.2 7004 &
+P6_TCP=$!
+sleep 1
+/sbin/ip netns exec clientA2 test_vm_e2e tcp-client 64514 10.0.0.1 64513 10.0.0.2 7004 || fail "6node tcp clientA2"
+wait "$P6_TCP" || fail "6node tcp server"
+
+for ns in clientA clientA2 ipv8R1 coreV4 ipv8R2 clientB; do
   /sbin/ip netns del "$ns" || fail "netns del $ns"
 done
 
