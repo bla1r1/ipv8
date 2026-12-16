@@ -13,6 +13,7 @@
 #include <linux/netdevice.h>
 #include <linux/socket.h>
 #include <linux/percpu.h>
+#include <linux/sysctl.h>
 #include <net/ip_tunnels.h>
 
 /*
@@ -90,6 +91,22 @@ static inline void ipv8_dev_set_netns_immutable(struct net_device *dev)
 	dev->netns_immutable = true;
 #else
 	dev->features |= NETIF_F_NETNS_LOCAL;
+#endif
+}
+
+/*
+ * Per-netns sysctl registration: Linux 6.6 added register_net_sysctl_sz()
+ * and deprecated sentinel entries in struct ctl_table arrays.
+ */
+static inline struct ctl_table_header *
+ipv8_register_net_sysctl(struct net *net, const char *path,
+			 struct ctl_table *table, size_t n_entries)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0)
+	return register_net_sysctl_sz(net, path, table, n_entries);
+#else
+	(void)n_entries;
+	return register_net_sysctl(net, path, table);
 #endif
 }
 

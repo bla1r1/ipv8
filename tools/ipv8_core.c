@@ -103,10 +103,58 @@ size_t ipv8_prefix_format(char *buf, size_t buflen, uint32_t rn, uint32_t la,
 		return 0;
 	return (size_t)w;
 }
-static bool parse_rn(const char *s, const char **end, uint32_t *rn)
+
+size_t ipv8_route_prefix_format(char *buf, size_t buflen, uint32_t rn,
+				uint32_t rn_mask, uint32_t la, uint32_t len)
+{
+	char lastr[16];
+	char rnstr[32];
+	int off = 0;
+	int i, w;
+
+	if (len > 32 || !buf || buflen == 0)
+		return 0;
+	if (rn_mask == 0xffffffffu || rn_mask == 0)
+		return ipv8_prefix_format(buf, buflen, rn, la, len);
+	if (!ipv8_la_format(lastr, sizeof(lastr), la))
+		return 0;
+
+	for (i = 0; i < 4; i++) {
+		int shift = (3 - i) * 8;
+		uint32_t m = (rn_mask >> shift) & 0xffu;
+		uint32_t o = (rn >> shift) & 0xffu;
+
+		if (i > 0)
+			rnstr[off++] = '.';
+		if (m == 0)
+			w = snprintf(rnstr + off, sizeof(rnstr) - (size_t)off, "*");
+		else
+			w = snprintf(rnstr + off, sizeof(rnstr) - (size_t)off,
+				     "%u", o);
+		if (w < 0 || (size_t)(off + w) >= sizeof(rnstr))
+			return 0;
+		off += w;
+	}
+
+	w = snprintf(buf, buflen, "%s-%s/%u", rnstr, lastr, len);
+	if (w < 0 || (size_t)w >= buflen)
+		return 0;
+	return (size_t)w;
+}
+
+static bool rn_allows_wildcard(uint32_t lead_oct)
+{
+	return lead_oct == IPV8_RN_PRIVATE_INTERNAL ||
+	       lead_oct == IPV8_RN_SCOPED ||
+	       lead_oct == IPV8_RN_RINE_PEERING;
+}
+
+static bool parse_rn(const char *s, const char **end, uint32_t *rn,
+		     uint32_t *rn_mask, bool allow_wildcard)
 {
 	const char *p = s;
 	uint32_t oct[4] = { 0, 0, 0, 0 };
+	uint32_t mask[4] = { 0xffu, 0xffu, 0xffu, 0xffu };
 	int i, dots = 0;
 
 	for (; *p && *p != '-' && *p != '/'; p++)
@@ -119,6 +167,7 @@ static bool parse_rn(const char *s, const char **end, uint32_t *rn)
 			e++;
 		if (!num(s, e, RN_DEC_MAX, rn))
 			return false;
+		*rn_mask = 0xffffffffu;
 		*end = e;
 		return true;
 	}
@@ -128,11 +177,20 @@ static bool parse_rn(const char *s, const char **end, uint32_t *rn)
 	for (i = 0; i < 4; i++) {
 		const char *e = p;
 
-		while (*e >= '0' && *e <= '9')
-			e++;
-		if (!num(p, e, 255, &oct[i]))
-			return false;
-		p = e;
+		if (allow_wildcard && *p == '*' &&
+		    (p[1] == '.' || p[1] == '-' || p[1] == '\0')) {
+			if (i == 0)
+				return false;
+			oct[i] = 0;
+			mask[i] = 0;
+			p++;
+		} else {
+			while (*e >= '0' && *e <= '9')
+				e++;
+			if (!num(p, e, 255, &oct[i]))
+				return false;
+			p = e;
+		}
 		if (i < 3) {
 			if (*p != '.')
 				return false;
@@ -141,20 +199,24 @@ static bool parse_rn(const char *s, const char **end, uint32_t *rn)
 	}
 	if (oct[0] == 0)
 		return false;
+	*rn_mask = (mask[0] << 24) | (mask[1] << 16) | (mask[2] << 8) | mask[3];
+	if (*rn_mask != 0xffffffffu && !rn_allows_wildcard(oct[0]))
+		return false;
 	*rn = (oct[0] << 24) | (oct[1] << 16) | (oct[2] << 8) | oct[3];
 	*end = p;
 	return true;
 }
 
-bool ipv8_prefix_parse(const char *str, struct ipv8_parsed *out)
+static bool parse_prefix_impl(const char *str, struct ipv8_parsed *out,
+			      bool allow_wildcard)
 {
 	const char *p, *e = NULL;
-	uint32_t rn = 0, la = 0;
+	uint32_t rn = 0, rn_mask = 0xffffffffu, la = 0;
 
 	if (!str || !out)
 		return false;
 	p = str;
-	if (!parse_rn(p, &e, &rn))
+	if (!parse_rn(p, &e, &rn, &rn_mask, allow_wildcard))
 		return false;
 	p = e;
 	if (*p != '-')
@@ -165,6 +227,7 @@ bool ipv8_prefix_parse(const char *str, struct ipv8_parsed *out)
 	while (*p && *p != '/')
 		p++;
 	out->rn = rn;
+	out->rn_mask = rn_mask;
 	out->la = la;
 	out->has_prefix = false;
 	out->prefix_len = 0;
@@ -182,6 +245,16 @@ bool ipv8_prefix_parse(const char *str, struct ipv8_parsed *out)
 		return false;
 	}
 	return true;
+}
+
+bool ipv8_prefix_parse(const char *str, struct ipv8_parsed *out)
+{
+	return parse_prefix_impl(str, out, false);
+}
+
+bool ipv8_route_prefix_parse(const char *str, struct ipv8_parsed *out)
+{
+	return parse_prefix_impl(str, out, true);
 }
 
 bool ipv8_addr_parse(const char *str, uint32_t *rn, uint32_t *la)

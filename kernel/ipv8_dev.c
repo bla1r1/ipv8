@@ -13,8 +13,13 @@
 struct ipv8_net {
 	struct net_device *dev;
 	struct ipv8_stats stats;
+	struct ctl_table_header *sysctl_hdr;
+	struct ctl_table sysctl_tbl[2];
+	int ip_forward;
 };
 
+static int ipv8_zero;
+static int ipv8_one = 1;
 static unsigned int ipv8_net_id;
 
 /*
@@ -215,6 +220,16 @@ struct ipv8_stats *ipv8_net_stats(const struct net *net)
 	return &((struct ipv8_net *)net_generic(net, ipv8_net_id))->stats;
 }
 
+bool ipv8_net_ip_forward(const struct net *net)
+{
+	const struct ipv8_net *in;
+
+	if (!net)
+		return false;
+	in = net_generic(net, ipv8_net_id);
+	return READ_ONCE(in->ip_forward) != 0;
+}
+
 static int __net_init ipv8_dev_net_init(struct net *net)
 {
 	struct ipv8_net *in = net_generic(net, ipv8_net_id);
@@ -234,6 +249,24 @@ static int __net_init ipv8_dev_net_init(struct net *net)
 		return -ENODEV;
 	}
 
+	in->ip_forward = 0;
+	memset(in->sysctl_tbl, 0, sizeof(in->sysctl_tbl));
+	in->sysctl_tbl[0].procname = "ip_forward";
+	in->sysctl_tbl[0].data = &in->ip_forward;
+	in->sysctl_tbl[0].maxlen = sizeof(int);
+	in->sysctl_tbl[0].mode = 0644;
+	in->sysctl_tbl[0].proc_handler = proc_dointvec_minmax;
+	in->sysctl_tbl[0].extra1 = &ipv8_zero;
+	in->sysctl_tbl[0].extra2 = &ipv8_one;
+
+	in->sysctl_hdr = ipv8_register_net_sysctl(net, "net/ipv8",
+						  in->sysctl_tbl, 1);
+	if (!in->sysctl_hdr) {
+		unregister_netdev(dev);
+		free_netdev(dev);
+		return -ENOMEM;
+	}
+
 	in->dev = dev;
 	return 0;
 }
@@ -242,6 +275,10 @@ static void __net_exit ipv8_dev_net_exit(struct net *net)
 {
 	struct ipv8_net *in = net_generic(net, ipv8_net_id);
 
+	if (in->sysctl_hdr) {
+		unregister_net_sysctl_table(in->sysctl_hdr);
+		in->sysctl_hdr = NULL;
+	}
 	if (in->dev) {
 		unregister_netdev(in->dev);
 		free_netdev(in->dev);

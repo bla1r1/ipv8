@@ -216,6 +216,9 @@ int ipv8_rcv_skb(struct sk_buff *skb)
 	if (skb->pkt_type != PACKET_HOST)
 		goto drop;
 
+	if (!ipv8_net_ip_forward(net))
+		goto drop;
+
 	if (unlikely(ip4->ttl <= 1)) {
 		ipv8_icmp_send_error(net, skb, shim, ip4, hlen,
 				     ICMP_TIME_EXCEEDED, ICMP_EXC_TTL);

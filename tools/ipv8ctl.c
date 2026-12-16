@@ -272,12 +272,12 @@ static int cmd_route_add(int fd, uint16_t fam, int argc, char **argv)
 	char buf[NL_BUF];
 	struct nlmsghdr *n;
 	struct ipv8_parsed p;
-	uint32_t ifindex = 0, mode = IPV8_FWD_NATIVE;
+	uint32_t ifindex = 0, mode = IPV8_FWD_NATIVE, flags = 0;
 	uint32_t gw_la = 0, via4 = 0;
 	bool has_gw = false, has_via4 = false;
 	int i;
 
-	if (argc < 1 || !ipv8_prefix_parse(argv[0], &p)) {
+	if (argc < 1 || !ipv8_route_prefix_parse(argv[0], &p)) {
 		fprintf(stderr, "ipv8ctl: invalid locator '%s'\n",
 			argc > 0 ? argv[0] : "");
 		return -1;
@@ -314,6 +314,8 @@ static int cmd_route_add(int fd, uint16_t fam, int argc, char **argv)
 				return -1;
 			}
 			has_via4 = true;
+		} else if (!strcmp(argv[i], "isolated")) {
+			flags |= IPV8_ROUTE_F_ISOLATED;
 		} else {
 			fprintf(stderr, "ipv8ctl: unexpected argument '%s'\n",
 				argv[i]);
@@ -324,9 +326,13 @@ static int cmd_route_add(int fd, uint16_t fam, int argc, char **argv)
 	n = msg_init(buf, fam, IPV8_CMD_ROUTE_ADD);
 	n->nlmsg_flags |= NLM_F_ACK;
 	add_be32(n, IPV8_ATTR_RN, p.rn);
+	if (p.rn_mask != 0xffffffffu)
+		add_be32(n, IPV8_ATTR_RN_MASK, p.rn_mask);
 	add_be32(n, IPV8_ATTR_LA, p.la);
 	add_u32(n, IPV8_ATTR_PREFIX, p.has_prefix ? p.prefix_len : 32u);
 	add_u32(n, IPV8_ATTR_FWD_MODE, mode);
+	if (flags)
+		add_u32(n, IPV8_ATTR_FLAGS, flags);
 	add_u32(n, IPV8_ATTR_IFINDEX, ifindex);
 	if (has_gw)
 		add_be32(n, IPV8_ATTR_GW_LA, gw_la);
@@ -346,7 +352,7 @@ static int cmd_route_del(int fd, uint16_t fam, int argc, char **argv)
 	struct nlmsghdr *n;
 	struct ipv8_parsed p;
 
-	if (argc != 1 || !ipv8_prefix_parse(argv[0], &p)) {
+	if (argc != 1 || !ipv8_route_prefix_parse(argv[0], &p)) {
 		fprintf(stderr, "ipv8ctl: invalid locator '%s'\n",
 			argc > 0 ? argv[0] : "");
 		return -1;
@@ -354,6 +360,8 @@ static int cmd_route_del(int fd, uint16_t fam, int argc, char **argv)
 	n = msg_init(buf, fam, IPV8_CMD_ROUTE_DEL);
 	n->nlmsg_flags |= NLM_F_ACK;
 	add_be32(n, IPV8_ATTR_RN, p.rn);
+	if (p.rn_mask != 0xffffffffu)
+		add_be32(n, IPV8_ATTR_RN_MASK, p.rn_mask);
 	add_be32(n, IPV8_ATTR_LA, p.la);
 	add_u32(n, IPV8_ATTR_PREFIX, p.has_prefix ? p.prefix_len : 32u);
 	if (nl_send(fd, n))
@@ -433,12 +441,15 @@ static int cmd_stats(int fd, uint16_t fam)
 
 struct route_row {
 	uint32_t rn;
+	uint32_t rn_mask;
 	uint32_t la;
 	uint32_t prefix_len;
 	uint32_t fwd_mode;
+	uint32_t flags;
 	uint32_t ifindex;
 	uint32_t tunnel_v4;
 	uint32_t gw_la;
+	bool seen;
 };
 
 static void route_attr_cb(uint16_t type, const void *data, size_t len, void *ctx)
@@ -452,6 +463,10 @@ static void route_attr_cb(uint16_t type, const void *data, size_t len, void *ctx
 	switch (type) {
 	case IPV8_ATTR_RN:
 		r->rn = ntohl(v);
+		r->seen = true;
+		break;
+	case IPV8_ATTR_RN_MASK:
+		r->rn_mask = ntohl(v);
 		break;
 	case IPV8_ATTR_LA:
 		r->la = ntohl(v);
@@ -461,6 +476,9 @@ static void route_attr_cb(uint16_t type, const void *data, size_t len, void *ctx
 		break;
 	case IPV8_ATTR_FWD_MODE:
 		r->fwd_mode = v;
+		break;
+	case IPV8_ATTR_FLAGS:
+		r->flags = v;
 		break;
 	case IPV8_ATTR_IFINDEX:
 		r->ifindex = v;
@@ -502,20 +520,25 @@ static int cmd_route_get(int fd, uint16_t fam, int argc, char **argv)
 		return -1;
 
 	memset(&row, 0, sizeof(row));
+	row.rn_mask = 0xffffffffu;
 	nl_for_each_attr(buf, (size_t)len, route_attr_cb, &row);
-	if (row.rn == 0 && row.la == 0) {
+	if (!row.seen) {
 		fprintf(stderr, "ipv8ctl: no route for %s\n", argv[0]);
 		return -1;
 	}
 
-	ipv8_prefix_format(loc_str, sizeof(loc_str), row.rn, row.la,
-			   (uint8_t)row.prefix_len);
+	ipv8_route_prefix_format(loc_str, sizeof(loc_str), row.rn, row.rn_mask,
+				 row.la, (uint8_t)row.prefix_len);
 	printf("route:     %s\n", loc_str);
 	printf("rn:        0x%08x\n", row.rn);
+	if (row.rn_mask != 0xffffffffu)
+		printf("rn_mask:   0x%08x\n", row.rn_mask);
 	printf("la:        0x%08x\n", row.la);
 	printf("prefix:    %u\n", row.prefix_len);
 	printf("mode:      %s\n",
 	       row.fwd_mode == IPV8_FWD_VRF ? "vrf" : "native");
+	if (row.flags & IPV8_ROUTE_F_ISOLATED)
+		printf("isolated:  yes\n");
 	printf("ifindex:   %u\n", row.ifindex);
 	if (row.gw_la != 0) {
 		inet_ntop(AF_INET, &row.gw_la, v4buf, sizeof(v4buf));
@@ -559,13 +582,16 @@ static int cmd_route_list(int fd, uint16_t fam)
 				return -1;
 			}
 			memset(&row, 0, sizeof(row));
+			row.rn_mask = 0xffffffffu;
 			nl_for_each_attr((const char *)h, h->nlmsg_len,
 					 route_attr_cb, &row);
-			ipv8_prefix_format(loc_str, sizeof(loc_str),
-					   row.rn, row.la,
-					   (uint8_t)row.prefix_len);
+			ipv8_route_prefix_format(loc_str, sizeof(loc_str),
+						 row.rn, row.rn_mask, row.la,
+						 (uint8_t)row.prefix_len);
 			printf("%s mode %s", loc_str,
 			       row.fwd_mode == IPV8_FWD_VRF ? "vrf" : "native");
+			if (row.flags & IPV8_ROUTE_F_ISOLATED)
+				printf(" isolated");
 			if (row.gw_la != 0) {
 				inet_ntop(AF_INET, &row.gw_la, v4buf,
 					  sizeof(v4buf));

@@ -25,7 +25,7 @@ ln -s usr/lib "$INITRD_DIR/lib64"
 ln -s lib "$INITRD_DIR/usr/lib64"
 
 cp "$(command -v busybox)" "$INITRD_DIR/bin/busybox"
-for cmd in sh insmod rmmod ip mount poweroff reboot dmesg sleep grep awk cat ls; do
+for cmd in sh insmod rmmod ip mount poweroff reboot dmesg sleep grep awk cat ls sysctl; do
   ln -s busybox "$INITRD_DIR/bin/$cmd"
 done
 
@@ -86,6 +86,64 @@ ipv8ctl route add 64513-10.0.0.0/24 dev lo mode vrf || { echo "=== VM_TEST_FAIL:
 ROUTES="$(ipv8ctl route list)"
 echo "$ROUTES"
 echo "$ROUTES" | grep -q "64513-10.0.0.0/24 mode vrf" || { echo "=== VM_TEST_FAIL: vrf route list ==="; poweroff -f; }
+
+echo "=== Verifying net.ipv8.ip_forward & per-RN / wildcard FIB rules ==="
+FWD_DEFAULT="$(cat /proc/sys/net/ipv8/ip_forward)"
+[ "$FWD_DEFAULT" = "0" ] || { echo "=== VM_TEST_FAIL: ip_forward default=$FWD_DEFAULT ==="; poweroff -f; }
+
+# 224.x / 255.x system RNs must be rejected at route add time
+if ipv8ctl route add 224.0.0.1-10.0.0.0/24 via4 127.0.0.1 2>/dev/null; then
+  echo "=== VM_TEST_FAIL: accepted 224.x route ==="
+  poweroff -f
+fi
+if ipv8ctl route add 255.255.255.255-10.0.0.0/24 via4 127.0.0.1 2>/dev/null; then
+  echo "=== VM_TEST_FAIL: accepted 255.x route ==="
+  poweroff -f
+fi
+
+# Master default route 0-0.0.0.0/0
+ipv8ctl route add 0-0.0.0.0/0 via4 127.0.0.9 mode native || { echo "=== VM_TEST_FAIL: master default add ==="; poweroff -f; }
+RG="$(ipv8ctl route get 64599-8.8.8.8)"
+echo "$RG" | grep -q "via4:      127.0.0.9" || { echo "=== VM_TEST_FAIL: public RN did not fall back to master default ==="; poweroff -f; }
+
+# 222.x (Scoped) and 201.x (Route Connect) must NOT leak to master default
+ipv8ctl route add 222.1.2.3-10.1.0.0/16 via4 127.0.0.2 mode native || { echo "=== VM_TEST_FAIL: scoped route add ==="; poweroff -f; }
+ipv8ctl route add 201.0.251.244-100.64.0.0/30 via4 127.0.0.3 mode native || { echo "=== VM_TEST_FAIL: route-connect add ==="; poweroff -f; }
+if ipv8ctl route get 222.1.2.3-192.0.2.1 2>/dev/null; then
+  echo "=== VM_TEST_FAIL: 222.x leaked into master default ==="
+  poweroff -f
+fi
+if ipv8ctl route get 222.9.9.9-10.1.0.5 2>/dev/null; then
+  echo "=== VM_TEST_FAIL: 222.9.9.9 leaked into 222.1.2.3 or master ==="
+  poweroff -f
+fi
+if ipv8ctl route get 201.0.251.244-8.8.8.8 2>/dev/null; then
+  echo "=== VM_TEST_FAIL: 201.x leaked into master default ==="
+  poweroff -f
+fi
+
+# Per-octet wildcard RN for 127.x (Private), 222.x (Scoped), 200.x (RINE)
+ipv8ctl route add '127.10.*.*-10.20.0.0/16' via4 127.0.0.4 mode native || { echo "=== VM_TEST_FAIL: 127.x wildcard add ==="; poweroff -f; }
+ipv8ctl route add 127.10.60.10-10.20.30.0/24 via4 127.0.0.5 mode native || { echo "=== VM_TEST_FAIL: 127.x exact add ==="; poweroff -f; }
+ipv8ctl route add '200.5.*.*-198.51.100.0/24' via4 127.0.0.6 mode native || { echo "=== VM_TEST_FAIL: 200.x wildcard add ==="; poweroff -f; }
+ipv8ctl route add '222.50.*.*-172.16.0.0/16' via4 127.0.0.7 mode native || { echo "=== VM_TEST_FAIL: 222.x wildcard add ==="; poweroff -f; }
+
+ipv8ctl route get 127.10.60.10-10.20.30.1 | grep -q "via4:      127.0.0.5" || { echo "=== VM_TEST_FAIL: exact RN did not beat wildcard ==="; poweroff -f; }
+ipv8ctl route get 127.10.99.1-10.20.30.1 | grep -q "via4:      127.0.0.4" || { echo "=== VM_TEST_FAIL: 127.x wildcard match failed ==="; poweroff -f; }
+ipv8ctl route get 127.10.99.1-8.8.8.8 | grep -q "via4:      127.0.0.9" || { echo "=== VM_TEST_FAIL: 127.x did not fall back to master default ==="; poweroff -f; }
+ipv8ctl route get 200.5.3.7-198.51.100.20 | grep -q "via4:      127.0.0.6" || { echo "=== VM_TEST_FAIL: 200.x wildcard match failed ==="; poweroff -f; }
+ipv8ctl route get 222.50.1.2-172.16.1.1 | grep -q "via4:      127.0.0.7" || { echo "=== VM_TEST_FAIL: 222.x wildcard match failed ==="; poweroff -f; }
+
+ipv8ctl route del '222.50.*.*-172.16.0.0/16' || { echo "=== VM_TEST_FAIL: 222.x wildcard del ==="; poweroff -f; }
+ipv8ctl route del '200.5.*.*-198.51.100.0/24' || { echo "=== VM_TEST_FAIL: 200.x wildcard del ==="; poweroff -f; }
+ipv8ctl route del 127.10.60.10-10.20.30.0/24 || { echo "=== VM_TEST_FAIL: 127.x exact del ==="; poweroff -f; }
+ipv8ctl route del '127.10.*.*-10.20.0.0/16' || { echo "=== VM_TEST_FAIL: 127.x wildcard del ==="; poweroff -f; }
+ipv8ctl route del 201.0.251.244-100.64.0.0/30 || { echo "=== VM_TEST_FAIL: route-connect del ==="; poweroff -f; }
+ipv8ctl route del 222.1.2.3-10.1.0.0/16 || { echo "=== VM_TEST_FAIL: scoped del ==="; poweroff -f; }
+ipv8ctl route del 0-0.0.0.0/0 || { echo "=== VM_TEST_FAIL: master default del ==="; poweroff -f; }
+
+echo "=== Enabling net.ipv8.ip_forward=1 ==="
+sysctl -w net.ipv8.ip_forward=1 || { echo "=== VM_TEST_FAIL: sysctl ip_forward=1 ==="; poweroff -f; }
 
 echo "=== Injecting live IPv8 packets ==="
 test_vm_packets || { echo "=== VM_TEST_FAIL: packets ==="; poweroff -f; }

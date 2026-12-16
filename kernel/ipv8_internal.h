@@ -53,10 +53,12 @@ struct ipv8_route {
 	struct list_head list;		/* RCU-protected FIB chain */
 	struct rcu_head rcu;
 	const struct net *net;		/* owning network namespace */
-	__be32 rn;			/* exact-match route number */
+	__be32 rn;			/* route number (wildcarded octets zeroed) */
+	__be32 rn_mask;			/* per-octet mask (0xff=exact, 0x00=*) */
 	__be32 la;			/* local address (IPv4 form) */
 	u8 prefix_len;			/* 0..32 bits of LA matched */
 	u8 fwd_mode;			/* IPV8_FWD_NATIVE | IPV8_FWD_VRF */
+	u32 flags;			/* IPV8_ROUTE_F_* */
 	int oif;			/* output ifindex, 0 = any */
 	__be32 gw_la;			/* next-hop local address */
 	__be32 tunnel_v4_dst;		/* outer IPv4 tunnel destination, 0 = none */
@@ -101,9 +103,11 @@ extern struct ipv8_stats ipv8_stats;
 extern struct genl_family ipv8_genl_family;
 
 /* kernel/ipv8_fib.c */
-int ipv8_fib_add(const struct net *net, __be32 rn, __be32 la, u8 prefix_len,
-		 u8 fwd_mode, int oif, __be32 gw_la, __be32 tunnel_v4_dst);
-int ipv8_fib_del(const struct net *net, __be32 rn, __be32 la, u8 prefix_len);
+int ipv8_fib_add(const struct net *net, __be32 rn, __be32 rn_mask, __be32 la,
+		 u8 prefix_len, u8 fwd_mode, u32 flags, int oif,
+		 __be32 gw_la, __be32 tunnel_v4_dst);
+int ipv8_fib_del(const struct net *net, __be32 rn, __be32 rn_mask, __be32 la,
+		 u8 prefix_len);
 struct ipv8_route *ipv8_fib_lookup(const struct net *net, __be32 rn, __be32 la);
 int ipv8_fib_get_at(const struct net *net, unsigned int index,
 		    struct ipv8_route *out);
@@ -153,6 +157,7 @@ int ipv8_dev_init(void);
 void ipv8_dev_exit(void);
 struct net_device *ipv8_dev_get(struct net *net);
 struct ipv8_stats *ipv8_net_stats(const struct net *net);
+bool ipv8_net_ip_forward(const struct net *net);
 int ipv8_dev_xmit_oif(struct net *net, struct sk_buff *skb, int oif,
 		      __be32 daddr_rn, __be32 daddr_la, bool scrub);
 
@@ -180,6 +185,22 @@ static inline bool ipv8_rn_is_drop(__be32 rn)
 	u8 oct = (u8)(ntohl(rn) >> 24);
 
 	return oct == IPV8_RN_SYSTEM_MASK || oct == IPV8_RN_SYSTEM;
+}
+
+static inline bool ipv8_rn_is_isolated_space(__be32 rn)
+{
+	u8 oct = (u8)(ntohl(rn) >> 24);
+
+	return oct == IPV8_RN_SCOPED || oct == IPV8_RN_ROUTE_CONNECT;
+}
+
+static inline bool ipv8_rn_allows_wildcard(__be32 rn)
+{
+	u8 oct = (u8)(ntohl(rn) >> 24);
+
+	return oct == IPV8_RN_PRIVATE_INTERNAL ||
+	       oct == IPV8_RN_SCOPED ||
+	       oct == IPV8_RN_RINE_PEERING;
 }
 
 static inline void ipv8_build_hdr(void *buf, __be32 srn, __be32 sla,

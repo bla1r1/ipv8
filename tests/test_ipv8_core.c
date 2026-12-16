@@ -229,6 +229,32 @@ static void test_v4compat(void)
 	CHECK(ipv8_is_ipv4_compatible(&p.shim) == false);
 }
 
+static void test_route_wildcard(void)
+{
+	struct ipv8_parsed p;
+	char buf[64];
+
+	/* Private 127.x, Scoped 222.x, and RINE 200.x allow per-octet '*'. */
+	CHECK(ipv8_route_prefix_parse("127.10.*.*-10.20.0.0/16", &p) == true);
+	CHECK(p.rn == 0x7f0a0000u && p.rn_mask == 0xffff0000u);
+	CHECK(p.la == 0x0a140000u && p.prefix_len == 16);
+	CHECK(ipv8_route_prefix_format(buf, sizeof(buf), p.rn, p.rn_mask,
+				       p.la, p.prefix_len) > 0);
+	CHECK(strcmp(buf, "127.10.*.*-10.20.0.0/16") == 0);
+
+	CHECK(ipv8_route_prefix_parse("222.0.*.1-10.0.0.0/8", &p) == true);
+	CHECK(p.rn == 0xde000001u && p.rn_mask == 0xffff00ffu);
+
+	CHECK(ipv8_route_prefix_parse("200.*.*.*-198.51.100.0/24", &p) == true);
+	CHECK(p.rn == 0xc8000000u && p.rn_mask == 0xff000000u);
+
+	/* Route Connect 201.x, public, and leading-octet '*' must fail. */
+	CHECK(ipv8_route_prefix_parse("201.0.*.*-100.64.0.0/30", &p) == false);
+	CHECK(ipv8_route_prefix_parse("192.0.*.*-10.0.0.0/8", &p) == false);
+	CHECK(ipv8_route_prefix_parse("*.10.0.1-10.0.0.0/8", &p) == false);
+	CHECK(ipv8_prefix_parse("127.10.*.*-10.0.0.0/8", &p) == false);
+}
+
 int main(void)
 {
 	test_layout();
@@ -237,6 +263,7 @@ int main(void)
 	test_reserved();
 	test_checksum();
 	test_v4compat();
+	test_route_wildcard();
 	printf("%d checks, %d failures\n", checks, failures);
 	return failures ? 1 : 0;
 }

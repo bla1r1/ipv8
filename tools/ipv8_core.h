@@ -14,6 +14,7 @@
 /* Result of parsing a canonical locator or prefix. */
 struct ipv8_parsed {
 	uint32_t	rn;		/* host order */
+	uint32_t	rn_mask;	/* host order, 0xffffffff = exact */
 	uint32_t	la;		/* host order, network byte order LA */
 	uint32_t	prefix_len;	/* 0..32, applies to LA only */
 	bool		has_prefix;
@@ -31,11 +32,23 @@ size_t ipv8_addr_format(char *buf, size_t buflen, uint32_t rn, uint32_t la);
 size_t ipv8_prefix_format(char *buf, size_t buflen, uint32_t rn, uint32_t la,
 			  uint32_t len);
 
+/*
+ * Render "<RN_OR_WILDCARD>-<LA>/<len>" using @rn_mask (0xff=exact, 0x00=*).
+ */
+size_t ipv8_route_prefix_format(char *buf, size_t buflen, uint32_t rn,
+				uint32_t rn_mask, uint32_t la, uint32_t len);
+
 /* Parse "<RN>-<LA>" into rn/la. Returns true on success. */
 bool ipv8_addr_parse(const char *str, uint32_t *rn, uint32_t *la);
 
 /* Parse "<RN>-<LA>/<len>" into parsed. Returns true on success. */
 bool ipv8_prefix_parse(const char *str, struct ipv8_parsed *out);
+
+/*
+ * Parse a route locator "<RN_OR_WILDCARD>-<LA>[/<len>]" where dotted octets
+ * in 127.x, 200.x, or 222.x RNs may use '*' as a per-octet wildcard.
+ */
+bool ipv8_route_prefix_parse(const char *str, struct ipv8_parsed *out);
 
 /* RFC 1071 16-bit one's complement checksum over an IPv4 header. */
 uint16_t ipv8_ip4_checksum(const void *ip4_hdr, size_t ihl_bytes);

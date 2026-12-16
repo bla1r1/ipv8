@@ -99,10 +99,14 @@ enum {
 	IPV8_ATTR_TUNNEL_V4,	/* be32, outer IPv4 tunnel destination */
 	IPV8_ATTR_LLADDR,	/* 6-byte L2 (MAC) address of the neighbor */
 	IPV8_ATTR_GW_LA,	/* be32, next-hop gateway local address */
+	IPV8_ATTR_RN_MASK,	/* be32, per-octet RN wildcard mask */
 	__IPV8_ATTR_MAX
 };
 
 #define IPV8_ATTR_MAX		(__IPV8_ATTR_MAX - 1)
+
+/* Route flags (IPV8_ATTR_FLAGS in IPV8_CMD_ROUTE_*) */
+#define IPV8_ROUTE_F_ISOLATED	0x1u	/* per-RN table: no master fallback */
 
 /*
  * IPv8 address: RN (exact match) + LA (IPv4, prefix-matchable).

@@ -28,13 +28,15 @@ static const struct nla_policy ipv8_policy[IPV8_ATTR_MAX + 1] = {
 	[IPV8_ATTR_LLADDR]	= { .type = NLA_BINARY,
 				    .len = ETH_ALEN },
 	[IPV8_ATTR_GW_LA]	= { .type = NLA_U32 },
+	[IPV8_ATTR_RN_MASK]	= { .type = NLA_U32 },
 };
 
 static int ipv8_route_add(struct sk_buff *skb, struct genl_info *info)
 {
 	struct ipv8_addr src = { }, dst = { };
-	__be32 rn = 0, la = 0, gw_la = 0, tunnel_v4_dst = 0;
-	u32 prefix = 0, mode = IPV8_FWD_NATIVE, oif = 0;
+	__be32 rn = 0, rn_mask = htonl(0xffffffffu), la = 0;
+	__be32 gw_la = 0, tunnel_v4_dst = 0;
+	u32 prefix = 0, mode = IPV8_FWD_NATIVE, oif = 0, flags = 0;
 	int err;
 
 	if (info->attrs[IPV8_ATTR_SRC]) {
@@ -49,6 +51,11 @@ static int ipv8_route_add(struct sk_buff *skb, struct genl_info *info)
 	}
 	if (info->attrs[IPV8_ATTR_RN])
 		rn = nla_get_be32(info->attrs[IPV8_ATTR_RN]);
+	if (info->attrs[IPV8_ATTR_RN_MASK]) {
+		rn_mask = nla_get_be32(info->attrs[IPV8_ATTR_RN_MASK]);
+		if (!rn_mask)
+			return -EINVAL;
+	}
 	if (info->attrs[IPV8_ATTR_LA])
 		la = nla_get_be32(info->attrs[IPV8_ATTR_LA]);
 	if (info->attrs[IPV8_ATTR_PREFIX]) {
@@ -61,6 +68,8 @@ static int ipv8_route_add(struct sk_buff *skb, struct genl_info *info)
 		if (mode > IPV8_FWD_VRF)
 			return -EINVAL;
 	}
+	if (info->attrs[IPV8_ATTR_FLAGS])
+		flags = nla_get_u32(info->attrs[IPV8_ATTR_FLAGS]);
 	if (info->attrs[IPV8_ATTR_IFINDEX])
 		oif = nla_get_u32(info->attrs[IPV8_ATTR_IFINDEX]);
 	if (info->attrs[IPV8_ATTR_GW_LA])
@@ -75,18 +84,23 @@ static int ipv8_route_add(struct sk_buff *skb, struct genl_info *info)
 	if (!gw_la)
 		gw_la = src.la;
 
-	err = ipv8_fib_add(genl_info_net(info), rn, la, (u8)prefix, (u8)mode,
-			   (int)oif, gw_la, tunnel_v4_dst);
+	err = ipv8_fib_add(genl_info_net(info), rn, rn_mask, la, (u8)prefix,
+			   (u8)mode, flags, (int)oif, gw_la, tunnel_v4_dst);
 	return err ? err : 0;
 }
 
 static int ipv8_route_del(struct sk_buff *skb, struct genl_info *info)
 {
-	__be32 rn = 0, la = 0;
+	__be32 rn = 0, rn_mask = htonl(0xffffffffu), la = 0;
 	u32 prefix = 0;
 
 	if (info->attrs[IPV8_ATTR_RN])
 		rn = nla_get_be32(info->attrs[IPV8_ATTR_RN]);
+	if (info->attrs[IPV8_ATTR_RN_MASK]) {
+		rn_mask = nla_get_be32(info->attrs[IPV8_ATTR_RN_MASK]);
+		if (!rn_mask)
+			return -EINVAL;
+	}
 	if (info->attrs[IPV8_ATTR_LA])
 		la = nla_get_be32(info->attrs[IPV8_ATTR_LA]);
 	if (info->attrs[IPV8_ATTR_PREFIX]) {
@@ -95,7 +109,7 @@ static int ipv8_route_del(struct sk_buff *skb, struct genl_info *info)
 			return -EINVAL;
 	}
 
-	return ipv8_fib_del(genl_info_net(info), rn, la, (u8)prefix);
+	return ipv8_fib_del(genl_info_net(info), rn, rn_mask, la, (u8)prefix);
 }
 
 static int ipv8_route_get(struct sk_buff *skb, struct genl_info *info)
@@ -135,9 +149,11 @@ static int ipv8_route_get(struct sk_buff *skb, struct genl_info *info)
 	}
 
 	if (nla_put_be32(msg, IPV8_ATTR_RN, rt.rn) ||
+	    nla_put_be32(msg, IPV8_ATTR_RN_MASK, rt.rn_mask) ||
 	    nla_put_be32(msg, IPV8_ATTR_LA, rt.la) ||
 	    nla_put_u32(msg, IPV8_ATTR_PREFIX, rt.prefix_len) ||
 	    nla_put_u32(msg, IPV8_ATTR_FWD_MODE, rt.fwd_mode) ||
+	    nla_put_u32(msg, IPV8_ATTR_FLAGS, rt.flags) ||
 	    nla_put_u32(msg, IPV8_ATTR_IFINDEX, (u32)rt.oif) ||
 	    (rt.gw_la && nla_put_be32(msg, IPV8_ATTR_GW_LA, rt.gw_la)) ||
 	    (rt.tunnel_v4_dst &&
@@ -213,9 +229,11 @@ static int ipv8_nl_route_list(struct sk_buff *skb, struct netlink_callback *cb)
 			break;
 
 		if (nla_put_be32(skb, IPV8_ATTR_RN, rt.rn) ||
+		    nla_put_be32(skb, IPV8_ATTR_RN_MASK, rt.rn_mask) ||
 		    nla_put_be32(skb, IPV8_ATTR_LA, rt.la) ||
 		    nla_put_u32(skb, IPV8_ATTR_PREFIX, rt.prefix_len) ||
 		    nla_put_u32(skb, IPV8_ATTR_FWD_MODE, rt.fwd_mode) ||
+		    nla_put_u32(skb, IPV8_ATTR_FLAGS, rt.flags) ||
 		    nla_put_u32(skb, IPV8_ATTR_IFINDEX, (u32)rt.oif) ||
 		    (rt.gw_la && nla_put_be32(skb, IPV8_ATTR_GW_LA, rt.gw_la)) ||
 		    (rt.tunnel_v4_dst &&
