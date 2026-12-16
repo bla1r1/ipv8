@@ -459,7 +459,7 @@ static void route_attr_cb(uint16_t type, const void *data, size_t len, void *ctx
 	case IPV8_ATTR_TUNNEL_V4:
 		r->tunnel_v4 = v;
 		break;
-	case IPV8_ATTR_SRC:
+	case IPV8_ATTR_GW_LA:
 		r->gw_la = v;
 		break;
 	default:
@@ -557,6 +557,11 @@ static int cmd_route_list(int fd, uint16_t fam)
 					   (uint8_t)row.prefix_len);
 			printf("%s mode %s", loc_str,
 			       row.fwd_mode == IPV8_FWD_VRF ? "vrf" : "native");
+			if (row.gw_la != 0) {
+				inet_ntop(AF_INET, &row.gw_la, v4buf,
+					  sizeof(v4buf));
+				printf(" gw %s", v4buf);
+			}
 			if (row.tunnel_v4 != 0) {
 				inet_ntop(AF_INET, &row.tunnel_v4, v4buf,
 					  sizeof(v4buf));

@@ -83,8 +83,10 @@ static int ipv8_repack_v4(struct sk_buff *skb, unsigned int hlen)
 
 static int ipv8_v4_fallback(struct sk_buff *skb, unsigned int hlen)
 {
+	struct net *net = skb->dev ? dev_net(skb->dev) : &init_net;
+
 	if (ipv8_repack_v4(skb, hlen)) {
-		atomic64_inc(&ipv8_stats.rx_dropped);
+		atomic64_inc(&ipv8_net_stats(net)->rx_dropped);
 		kfree_skb(skb);
 		return NET_RX_DROP;
 	}
@@ -106,7 +108,7 @@ int ipv8_vrf_forward(struct sk_buff *skb, unsigned int hlen, __be32 daddr_rn,
 	struct net_device *vrf;
 
 	if (!skb->dev) {
-		atomic64_inc(&ipv8_stats.rx_dropped);
+		atomic64_inc(&ipv8_net_stats(&init_net)->rx_dropped);
 		kfree_skb(skb);
 		return NET_RX_DROP;
 	}
@@ -115,7 +117,7 @@ int ipv8_vrf_forward(struct sk_buff *skb, unsigned int hlen, __be32 daddr_rn,
 	net = dev_net(skb->dev);
 
 	if (ipv8_repack_v4(skb, hlen)) {
-		atomic64_inc(&ipv8_stats.rx_dropped);
+		atomic64_inc(&ipv8_net_stats(net)->rx_dropped);
 		kfree_skb(skb);
 		return NET_RX_DROP;
 	}
@@ -141,7 +143,7 @@ int ipv8_vrf_forward(struct sk_buff *skb, unsigned int hlen, __be32 daddr_rn,
 		vrf = dev_get_by_index_rcu(net, oif);
 	if (!vrf || !(vrf->flags & IFF_UP)) {
 		rcu_read_unlock();
-		atomic64_inc(&ipv8_stats.rx_dropped);
+		atomic64_inc(&ipv8_net_stats(net)->rx_dropped);
 		kfree_skb(skb);
 		return NET_RX_DROP;
 	}
@@ -150,7 +152,7 @@ int ipv8_vrf_forward(struct sk_buff *skb, unsigned int hlen, __be32 daddr_rn,
 	skb->dev = vrf;
 	rcu_read_unlock();
 
-	atomic64_inc(&ipv8_stats.fwd_packets);
+	atomic64_inc(&ipv8_net_stats(net)->fwd_packets);
 	ipv8_netif_rx(skb);
 	dev_put(vrf);
 	return NET_RX_SUCCESS;
@@ -207,25 +209,38 @@ int ipv8_rcv_skb(struct sk_buff *skb)
 	if (unlikely(iph->frag_off & htons(IP_MF | IP_OFFSET)))
 		goto drop;
 
-	atomic64_inc(&ipv8_stats.rx_packets);
-	atomic64_add(skb->len, &ipv8_stats.rx_bytes);
+	net = skb->dev ? dev_net(skb->dev) : &init_net;
+
+	atomic64_inc(&ipv8_net_stats(net)->rx_packets);
+	atomic64_add(skb->len, &ipv8_net_stats(net)->rx_bytes);
 
 	/* IPv4-compatible form: both route numbers are zero. */
 	if (!iph->saddr_rn && !iph->daddr_rn) {
-		atomic64_inc(&ipv8_stats.rx_v4_compat);
+		atomic64_inc(&ipv8_net_stats(net)->rx_v4_compat);
 		return ipv8_v4_fallback(skb, hlen);
 	}
-
-	net = skb->dev ? dev_net(skb->dev) : &init_net;
 
 	if (ipv8_sock_rcv(net, skb, iph, hlen) == 0)
 		return NET_RX_SUCCESS;
 
+	/* ipv8_sock_rcv() may have pulled/linearized the skb. */
+	iph = ipv8_hdr(skb);
+
 	if (ipv8_icmp_rcv(net, skb, iph, hlen) == 0)
 		return NET_RX_SUCCESS;
 
-	/* Both handlers may have pulled/linearized the skb: reload the header. */
+	/* ipv8_icmp_rcv() may have pulled/linearized the skb. */
 	iph = ipv8_hdr(skb);
+
+	/* Packets addressed to our own local locator must not be forwarded. */
+	rcu_read_lock();
+	if (ipv8_addr_is_local(net, iph->daddr_rn, iph->daddr_la, -1)) {
+		rcu_read_unlock();
+		ipv8_icmp_send_error(net, skb, iph, hlen, ICMP_DEST_UNREACH,
+				     ICMP_PORT_UNREACH);
+		goto drop;
+	}
+	rcu_read_unlock();
 
 	if (unlikely(iph->ttl <= 1)) {
 		ipv8_icmp_send_error(net, skb, iph, hlen, ICMP_TIME_EXCEEDED,
@@ -256,7 +271,7 @@ int ipv8_rcv_skb(struct sk_buff *skb)
 	iph->ttl--;
 	iph->check = ipv8_hdr_calc_csum(iph, hlen);
 
-	atomic64_inc(&ipv8_stats.fwd_packets);
+	atomic64_inc(&ipv8_net_stats(net)->fwd_packets);
 
 	if (tunnel_v4_dst) {
 		ipv8_tunnel_xmit(net, skb, tunnel_v4_dst);
@@ -266,7 +281,7 @@ int ipv8_rcv_skb(struct sk_buff *skb)
 	if (oif > 0) {
 		if (ipv8_dev_xmit_oif(net, skb, oif, iph->daddr_rn,
 				      nexthop_la, true) < 0) {
-			atomic64_inc(&ipv8_stats.rx_dropped);
+			atomic64_inc(&ipv8_net_stats(net)->rx_dropped);
 			return NET_RX_DROP;
 		}
 		return NET_RX_SUCCESS;
@@ -274,7 +289,7 @@ int ipv8_rcv_skb(struct sk_buff *skb)
 
 	/* No output device: the packet is not for us, drop it. */
 drop:
-	atomic64_inc(&ipv8_stats.rx_dropped);
+	atomic64_inc(&ipv8_net_stats(net)->rx_dropped);
 	kfree_skb(skb);
 	return NET_RX_DROP;
 }

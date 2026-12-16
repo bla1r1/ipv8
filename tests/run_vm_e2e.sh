@@ -141,15 +141,16 @@ wait "$SRV_PID" || fail "e2e server"
 sleep 1
 
 echo "=== Reading kernel stats via Generic Netlink ==="
-STATS="$(ipv8ctl stats)"
-echo "$STATS"
+STATS_A="$(/sbin/ip netns exec hostA ipv8ctl stats)"
+STATS_B="$(/sbin/ip netns exec hostB ipv8ctl stats)"
+echo "$STATS_A"
 
 get_stat() {
-  echo "$STATS" | awk -v k="$1:" '$1 == k { print $2 }'
+  echo "$1" | awk -v k="$2:" '$1 == k { print $2 }'
 }
 
-TTUN="$(get_stat tx_tun_pkts)"
-RTUN="$(get_stat rx_tun_pkts)"
+TTUN=$(( $(get_stat "$STATS_A" tx_tun_pkts) + $(get_stat "$STATS_B" tx_tun_pkts) ))
+RTUN=$(( $(get_stat "$STATS_A" rx_tun_pkts) + $(get_stat "$STATS_B" rx_tun_pkts) ))
 
 /sbin/ip netns exec hostA ipv8ctl route del 64513-10.0.0.2/32 || fail "route del hostA"
 /sbin/ip netns exec hostB ipv8ctl route del 64512-10.0.0.1/32 || fail "route del hostB"
@@ -181,7 +182,7 @@ wait "$NAT_SRV_PID" || fail "native veth server"
 sleep 1
 
 # The native exchange must have produced fresh IPv8 traffic (tx_packets).
-NATIVE_STATS="$(ipv8ctl stats)"
+NATIVE_STATS="$(/sbin/ip netns exec natA ipv8ctl stats)"
 echo "$NATIVE_STATS"
 NATIVE="$(echo "$NATIVE_STATS" | awk '$1 == "tx_packets:" { print $2 }')"
 NATIVE="${NATIVE:-0}"

@@ -14,6 +14,8 @@
 /* Decapsulation: an IPv4 payload carrying IPPROTO_IPV8. */
 static int ipv8_ip4_rcv(struct sk_buff *skb)
 {
+	struct net *net = skb->dev ? dev_net(skb->dev) : &init_net;
+	struct ipv8_stats *st = ipv8_net_stats(net);
 	const struct iphdr *outer;
 	__be32 outer_saddr;
 
@@ -24,15 +26,14 @@ static int ipv8_ip4_rcv(struct sk_buff *skb)
 	 */
 	outer = ip_hdr(skb);
 	outer_saddr = outer->saddr;
-	if (!ipv8_fib_has_tunnel_peer(skb->dev ? dev_net(skb->dev) : &init_net,
-				      outer_saddr)) {
-		atomic64_inc(&ipv8_stats.rx_dropped);
+	if (!ipv8_fib_has_tunnel_peer(net, outer_saddr)) {
+		atomic64_inc(&st->rx_dropped);
 		kfree_skb(skb);
 		return NET_RX_DROP;
 	}
 
 	if (!pskb_may_pull(skb, IPV8_MIN_HDR_LEN)) {
-		atomic64_inc(&ipv8_stats.rx_dropped);
+		atomic64_inc(&st->rx_dropped);
 		kfree_skb(skb);
 		return NET_RX_DROP;
 	}
@@ -40,7 +41,7 @@ static int ipv8_ip4_rcv(struct sk_buff *skb)
 	skb_scrub_packet(skb, false);
 	skb_reset_network_header(skb);
 	skb->protocol = htons(ETH_P_IPV8);
-	atomic64_inc(&ipv8_stats.rx_tun_packets);
+	atomic64_inc(&st->rx_tun_packets);
 
 	return ipv8_rcv_skb(skb);
 }
@@ -80,9 +81,9 @@ int ipv8_tunnel_xmit(struct net *net, struct sk_buff *skb, __be32 dst_v4)
 
 	skb_reset_inner_headers(skb);
 	skb->dev = ipv8_dev_get(net);
-	atomic64_inc(&ipv8_stats.tx_tun_packets);
-	iptunnel_xmit(NULL, rt, skb, fl4.saddr, dst_v4, IPPROTO_IPV8,
-		      0, 64, 0, false, 0);
+	atomic64_inc(&ipv8_net_stats(net)->tx_tun_packets);
+	ipv8_iptunnel_xmit(NULL, rt, skb, fl4.saddr, dst_v4, IPPROTO_IPV8,
+			   0, 64, 0, false);
 	return 0;
 }
 

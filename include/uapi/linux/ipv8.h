@@ -97,6 +97,7 @@ enum {
 	IPV8_ATTR_FLAGS,	/* be32 */
 	IPV8_ATTR_TUNNEL_V4,	/* be32, outer IPv4 tunnel destination */
 	IPV8_ATTR_LLADDR,	/* 6-byte L2 (MAC) address of the neighbor */
+	IPV8_ATTR_GW_LA,	/* be32, next-hop gateway local address */
 	__IPV8_ATTR_MAX
 };
 

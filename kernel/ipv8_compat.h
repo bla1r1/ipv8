@@ -13,6 +13,7 @@
 #include <linux/netdevice.h>
 #include <linux/socket.h>
 #include <linux/percpu.h>
+#include <net/ip_tunnels.h>
 
 /*
  * bind()/connect() callbacks: commit 6.19 replaced the fixed-size
@@ -62,6 +63,21 @@ static inline void ipv8_dev_free_tstats(struct net_device *dev)
 		free_percpu(dev->tstats);
 		dev->tstats = NULL;
 	}
+#endif
+}
+
+/*
+ * iptunnel_xmit(): Linux 6.10 added the trailing @ipcb_flags argument.
+ */
+static inline void ipv8_iptunnel_xmit(struct sock *sk, struct rtable *rt,
+				      struct sk_buff *skb, __be32 src,
+				      __be32 dst, u8 proto, u8 tos, u8 ttl,
+				      __be16 df, bool xnet)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 10, 0)
+	iptunnel_xmit(sk, rt, skb, src, dst, proto, tos, ttl, df, xnet, 0);
+#else
+	iptunnel_xmit(sk, rt, skb, src, dst, proto, tos, ttl, df, xnet);
 #endif
 }
 

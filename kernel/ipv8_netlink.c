@@ -27,6 +27,7 @@ static const struct nla_policy ipv8_policy[IPV8_ATTR_MAX + 1] = {
 				    .len = sizeof(struct ipv8_addr) },
 	[IPV8_ATTR_LLADDR]	= { .type = NLA_BINARY,
 				    .len = ETH_ALEN },
+	[IPV8_ATTR_GW_LA]	= { .type = NLA_U32 },
 };
 
 static int ipv8_route_add(struct sk_buff *skb, struct genl_info *info)
@@ -36,10 +37,16 @@ static int ipv8_route_add(struct sk_buff *skb, struct genl_info *info)
 	u32 prefix = 0, mode = IPV8_FWD_NATIVE, oif = 0;
 	int err;
 
-	if (info->attrs[IPV8_ATTR_SRC])
+	if (info->attrs[IPV8_ATTR_SRC]) {
+		if (nla_len(info->attrs[IPV8_ATTR_SRC]) < sizeof(src))
+			return -EINVAL;
 		memcpy(&src, nla_data(info->attrs[IPV8_ATTR_SRC]), sizeof(src));
-	if (info->attrs[IPV8_ATTR_DST])
+	}
+	if (info->attrs[IPV8_ATTR_DST]) {
+		if (nla_len(info->attrs[IPV8_ATTR_DST]) < sizeof(dst))
+			return -EINVAL;
 		memcpy(&dst, nla_data(info->attrs[IPV8_ATTR_DST]), sizeof(dst));
+	}
 	if (info->attrs[IPV8_ATTR_RN])
 		rn = nla_get_be32(info->attrs[IPV8_ATTR_RN]);
 	if (info->attrs[IPV8_ATTR_LA])
@@ -53,6 +60,8 @@ static int ipv8_route_add(struct sk_buff *skb, struct genl_info *info)
 		mode = nla_get_u32(info->attrs[IPV8_ATTR_FWD_MODE]);
 	if (info->attrs[IPV8_ATTR_IFINDEX])
 		oif = nla_get_u32(info->attrs[IPV8_ATTR_IFINDEX]);
+	if (info->attrs[IPV8_ATTR_GW_LA])
+		gw_la = nla_get_be32(info->attrs[IPV8_ATTR_GW_LA]);
 	if (info->attrs[IPV8_ATTR_TUNNEL_V4])
 		tunnel_v4_dst = nla_get_be32(info->attrs[IPV8_ATTR_TUNNEL_V4]);
 
@@ -127,7 +136,7 @@ static int ipv8_route_get(struct sk_buff *skb, struct genl_info *info)
 	    nla_put_u32(msg, IPV8_ATTR_PREFIX, rt.prefix_len) ||
 	    nla_put_u32(msg, IPV8_ATTR_FWD_MODE, rt.fwd_mode) ||
 	    nla_put_u32(msg, IPV8_ATTR_IFINDEX, (u32)rt.oif) ||
-	    (rt.gw_la && nla_put_be32(msg, IPV8_ATTR_SRC, rt.gw_la)) ||
+	    (rt.gw_la && nla_put_be32(msg, IPV8_ATTR_GW_LA, rt.gw_la)) ||
 	    (rt.tunnel_v4_dst &&
 	     nla_put_be32(msg, IPV8_ATTR_TUNNEL_V4, rt.tunnel_v4_dst))) {
 		genlmsg_cancel(msg, hdr);
@@ -141,19 +150,20 @@ static int ipv8_route_get(struct sk_buff *skb, struct genl_info *info)
 
 static int ipv8_stat_get(struct sk_buff *skb, struct genl_info *info)
 {
+	struct ipv8_stats *ns = ipv8_net_stats(genl_info_net(info));
 	static const struct {
 		u32 attr;
-		atomic64_t *cnt;
+		size_t off;
 	} stats[] = {
-		{ IPV8_STAT_RX_PKTS,		&ipv8_stats.rx_packets },
-		{ IPV8_STAT_RX_BYTES,		&ipv8_stats.rx_bytes },
-		{ IPV8_STAT_RX_DROPPED,		&ipv8_stats.rx_dropped },
-		{ IPV8_STAT_RX_V4_COMPAT,	&ipv8_stats.rx_v4_compat },
-		{ IPV8_STAT_TX_PKTS,		&ipv8_stats.tx_packets },
-		{ IPV8_STAT_TX_BYTES,		&ipv8_stats.tx_bytes },
-		{ IPV8_STAT_FWD_PKTS,		&ipv8_stats.fwd_packets },
-		{ IPV8_STAT_RX_TUN_PKTS,	&ipv8_stats.rx_tun_packets },
-		{ IPV8_STAT_TX_TUN_PKTS,	&ipv8_stats.tx_tun_packets },
+		{ IPV8_STAT_RX_PKTS,		offsetof(struct ipv8_stats, rx_packets) },
+		{ IPV8_STAT_RX_BYTES,		offsetof(struct ipv8_stats, rx_bytes) },
+		{ IPV8_STAT_RX_DROPPED,		offsetof(struct ipv8_stats, rx_dropped) },
+		{ IPV8_STAT_RX_V4_COMPAT,	offsetof(struct ipv8_stats, rx_v4_compat) },
+		{ IPV8_STAT_TX_PKTS,		offsetof(struct ipv8_stats, tx_packets) },
+		{ IPV8_STAT_TX_BYTES,		offsetof(struct ipv8_stats, tx_bytes) },
+		{ IPV8_STAT_FWD_PKTS,		offsetof(struct ipv8_stats, fwd_packets) },
+		{ IPV8_STAT_RX_TUN_PKTS,	offsetof(struct ipv8_stats, rx_tun_packets) },
+		{ IPV8_STAT_TX_TUN_PKTS,	offsetof(struct ipv8_stats, tx_tun_packets) },
 	};
 	struct sk_buff *msg;
 	void *hdr;
@@ -171,8 +181,11 @@ static int ipv8_stat_get(struct sk_buff *skb, struct genl_info *info)
 	}
 
 	for (i = 0; i < ARRAY_SIZE(stats); i++) {
+		const atomic64_t *cnt = (const atomic64_t *)((const char *)ns +
+							     stats[i].off);
+
 		if (nla_put_u64_64bit(msg, stats[i].attr,
-				      atomic64_read(stats[i].cnt), 0)) {
+				      atomic64_read(cnt), 0)) {
 			genlmsg_cancel(msg, hdr);
 			nlmsg_free(msg);
 			return -EMSGSIZE;
@@ -201,6 +214,7 @@ static int ipv8_nl_route_list(struct sk_buff *skb, struct netlink_callback *cb)
 		    nla_put_u32(skb, IPV8_ATTR_PREFIX, rt.prefix_len) ||
 		    nla_put_u32(skb, IPV8_ATTR_FWD_MODE, rt.fwd_mode) ||
 		    nla_put_u32(skb, IPV8_ATTR_IFINDEX, (u32)rt.oif) ||
+		    (rt.gw_la && nla_put_be32(skb, IPV8_ATTR_GW_LA, rt.gw_la)) ||
 		    (rt.tunnel_v4_dst &&
 		     nla_put_be32(skb, IPV8_ATTR_TUNNEL_V4, rt.tunnel_v4_dst))) {
 			genlmsg_cancel(skb, hdr);

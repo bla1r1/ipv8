@@ -135,8 +135,8 @@ void ipv8_icmp_send_error(struct net *net, struct sk_buff *orig_skb,
 
 	ic->checksum = ip_compute_csum(ic, sizeof(*ic) + quote);
 
-	atomic64_inc(&ipv8_stats.tx_packets);
-	atomic64_add(nskb->len, &ipv8_stats.tx_bytes);
+	atomic64_inc(&ipv8_net_stats(net)->tx_packets);
+	atomic64_add(nskb->len, &ipv8_net_stats(net)->tx_bytes);
 
 	ipv8_icmp_xmit(net, nskb, iph->daddr_rn, iph->daddr_la);
 }
@@ -219,8 +219,8 @@ int ipv8_icmp_rcv(struct net *net, struct sk_buff *skb,
 
 	consume_skb(skb);
 
-	atomic64_inc(&ipv8_stats.tx_packets);
-	atomic64_add(nskb->len, &ipv8_stats.tx_bytes);
+	atomic64_inc(&ipv8_net_stats(net)->tx_packets);
+	atomic64_add(nskb->len, &ipv8_net_stats(net)->tx_bytes);
 
 	ipv8_icmp_xmit(net, nskb, oiph->daddr_rn, oiph->daddr_la);
 	return 0;

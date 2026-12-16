@@ -55,34 +55,38 @@ static __sum16 ipv8_udp_csum(__be32 srn, __be32 sla, __be32 drn, __be32 dla,
 	return csum_fold(csum);
 }
 
-static __be16 ipv8_new_port(void)
-{
-	static u32 next = 32768;
-	u32 p;
-	spin_lock_bh(&ipv8_sock_lock);
-	p = next++;
-	if (next > 60999)
-		next = 32768;
-	spin_unlock_bh(&ipv8_sock_lock);
-	return htons(p);
-}
-
-static bool ipv8_busy(struct sock *sk, __be16 port, __be32 rn, __be32 la)
+static bool ipv8_busy_locked(struct sock *sk, __be16 port, __be32 rn, __be32 la)
 {
 	struct ipv8_sock *o;
-	bool busy = false;
-	spin_lock_bh(&ipv8_sock_lock);
+
 	list_for_each_entry(o, &ipv8_sock_list, node) {
+		if (&o->sk == sk)
+			continue;
 		if (o->bind_port != port || sock_net(&o->sk) != sock_net(sk))
 			continue;
 		if ((rn && o->bind_rn && o->bind_rn != rn) ||
 		    (la && o->bind_la && o->bind_la != la))
 			continue;
-		busy = true;
-		break;
+		return true;
 	}
-	spin_unlock_bh(&ipv8_sock_lock);
-	return busy;
+	return false;
+}
+
+static __be16 ipv8_new_port_locked(struct sock *sk, __be32 rn, __be32 la)
+{
+	static u32 next = 32768;
+	u32 tries;
+
+	for (tries = 0; tries <= 60999 - 32768; tries++) {
+		u32 p = next++;
+		__be16 port = htons((u16)p);
+
+		if (next > 60999)
+			next = 32768;
+		if (!ipv8_busy_locked(sk, port, rn, la))
+			return port;
+	}
+	return 0;
 }
 
 static int ipv8_create(struct net *net, struct socket *sock, int proto, int kern)
@@ -150,8 +154,7 @@ static int ipv8_bind(struct socket *sock, ipv8_sockaddr_t *a, int len)
 	 * Binding a locator that is not configured on this host would let an
 	 * unprivileged process impersonate another node's address.
 	 */
-	if ((sin8->sin8_rn || sin8->sin8_la) &&
-	    ipv8_addr_count(sock_net(sk)) > 0) {
+	if (sin8->sin8_rn || sin8->sin8_la) {
 		rcu_read_lock();
 		local = ipv8_addr_is_local(sock_net(sk), sin8->sin8_rn,
 					   sin8->sin8_la, -1);
@@ -161,20 +164,26 @@ static int ipv8_bind(struct socket *sock, ipv8_sockaddr_t *a, int len)
 			return -EADDRNOTAVAIL;
 	}
 	lock_sock(sk);
+	spin_lock_bh(&ipv8_sock_lock);
 	if (sk->sk_type == SOCK_RAW) {
 		isk->bind_port = sin8->sin8_port;
 		isk->bind_rn = sin8->sin8_rn;
 		isk->bind_la = sin8->sin8_la;
 	} else {
-		port = sin8->sin8_port ? sin8->sin8_port : ipv8_new_port();
-		if (ipv8_busy(sk, port, sin8->sin8_rn, sin8->sin8_la))
+		port = sin8->sin8_port ?
+			sin8->sin8_port :
+			ipv8_new_port_locked(sk, sin8->sin8_rn, sin8->sin8_la);
+		if (!port || (sin8->sin8_port &&
+			      ipv8_busy_locked(sk, port, sin8->sin8_rn,
+					       sin8->sin8_la))) {
 			err = -EADDRINUSE;
-		else {
+		} else {
 			isk->bind_port = port;
 			isk->bind_rn = sin8->sin8_rn;
 			isk->bind_la = sin8->sin8_la;
 		}
 	}
+	spin_unlock_bh(&ipv8_sock_lock);
 	release_sock(sk);
 	return err;
 }
@@ -256,8 +265,16 @@ static int ipv8_sendmsg(struct socket *sock, struct msghdr *msg, size_t len)
 	}
 
 	lock_sock(sk);
-	if (!is_raw && !isk->bind_port)
-		isk->bind_port = ipv8_new_port();
+	if (!is_raw && !isk->bind_port) {
+		spin_lock_bh(&ipv8_sock_lock);
+		isk->bind_port = ipv8_new_port_locked(sk, isk->bind_rn,
+						      isk->bind_la);
+		spin_unlock_bh(&ipv8_sock_lock);
+		if (!isk->bind_port) {
+			release_sock(sk);
+			return -EAGAIN;
+		}
+	}
 	rcu_read_lock();
 	rt = ipv8_fib_lookup(sock_net(sk), drn, dla);
 	if (!rt) {
@@ -289,8 +306,18 @@ static int ipv8_sendmsg(struct socket *sock, struct msghdr *msg, size_t len)
 	iph->protocol = is_raw ?
 		(sk->sk_protocol ? (u8)sk->sk_protocol : IPPROTO_RAW) :
 		IPPROTO_UDP;
-	iph->saddr_rn = isk->bind_rn;
-	iph->saddr_la = isk->bind_la;
+	if (isk->bind_rn || isk->bind_la) {
+		iph->saddr_rn = isk->bind_rn;
+		iph->saddr_la = isk->bind_la;
+	} else {
+		__be32 srn = 0, sla = 0;
+
+		rcu_read_lock();
+		ipv8_addr_pick_src(sock_net(sk), &srn, &sla, oif);
+		rcu_read_unlock();
+		iph->saddr_rn = srn;
+		iph->saddr_la = sla;
+	}
 	iph->daddr_rn = drn;
 	iph->daddr_la = dla;
 	iph->check = ipv8_hdr_calc_csum(iph, IPV8_MIN_HDR_LEN);
@@ -317,8 +344,9 @@ static int ipv8_sendmsg(struct socket *sock, struct msghdr *msg, size_t len)
 		if (!uh->check)
 			uh->check = CSUM_MANGLED_0;
 	}
-	atomic64_inc(&ipv8_stats.tx_packets);
-	atomic64_add(skb->len, &ipv8_stats.tx_bytes);
+	atomic64_inc(&ipv8_net_stats(sock_net(sk))->tx_packets);
+	atomic64_add(skb->len, &ipv8_net_stats(sock_net(sk))->tx_bytes);
+	skb_reset_network_header(skb);
 	if (tun) {
 		err = ipv8_tunnel_xmit(sock_net(sk), skb, tun);
 		release_sock(sk);
@@ -347,7 +375,6 @@ static int ipv8_sendmsg(struct socket *sock, struct msghdr *msg, size_t len)
 		release_sock(sk);
 		return -ENODEV;
 	}
-	skb_reset_network_header(skb);
 	ipv8_rcv_skb(skb);
 	release_sock(sk);
 	return (int)len;

@@ -46,19 +46,32 @@ int ipv8_dev_xmit_oif(struct net *net, struct sk_buff *skb, int oif,
 		kfree_skb(skb);
 		return -EMSGSIZE;
 	}
-	if (out->addr_len == ETH_ALEN &&
-	    !ipv8_neigh_get_one(net, daddr_rn, daddr_la, oif, &neigh)) {
-		lladdr = neigh.lladdr;
-		has_ll = true;
+	if (out->addr_len == ETH_ALEN) {
+		if (!ipv8_neigh_get_one(net, daddr_rn, daddr_la, oif, &neigh)) {
+			lladdr = neigh.lladdr;
+			has_ll = true;
+		} else {
+			rcu_read_unlock();
+			kfree_skb(skb);
+			return -EHOSTUNREACH;
+		}
 	}
 	dev_hold(out);
 	rcu_read_unlock();
 
 	if (scrub)
 		skb_scrub_packet(skb, false);
+	if (has_ll && skb_cow_head(skb, LL_RESERVED_SPACE(out)) < 0) {
+		dev_put(out);
+		kfree_skb(skb);
+		return -ENOMEM;
+	}
 	skb->dev = out;
+	skb->protocol = htons(ETH_P_IPV8);
+	skb_reset_network_header(skb);
 	if (has_ll)
-		dev_hard_header(skb, out, ETH_P_IPV8, lladdr, NULL, skb->len);
+		dev_hard_header(skb, out, ETH_P_IPV8, lladdr, out->dev_addr,
+				skb->len);
 	err = dev_queue_xmit(skb);
 	dev_put(out);
 
@@ -74,6 +87,8 @@ static netdev_tx_t ipv8_xmit(struct sk_buff *skb, struct net_device *dev)
 	int oif;
 	__be32 nexthop_la;
 	__be32 tunnel_v4_dst;
+
+	struct ipv8_stats *st = ipv8_net_stats(dev_net(dev));
 
 	if (skb->len < IPV8_MIN_HDR_LEN)
 		goto drop;
@@ -105,8 +120,8 @@ static netdev_tx_t ipv8_xmit(struct sk_buff *skb, struct net_device *dev)
 	nexthop_la = rt->gw_la ? rt->gw_la : iph->daddr_la;
 	rcu_read_unlock();
 
-	atomic64_inc(&ipv8_stats.tx_packets);
-	atomic64_add(skb->len, &ipv8_stats.tx_bytes);
+	atomic64_inc(&st->tx_packets);
+	atomic64_add(skb->len, &st->tx_bytes);
 
 	if (fwd_mode == IPV8_FWD_VRF) {
 		ipv8_vrf_forward(skb, hlen, iph->daddr_rn, oif);
@@ -122,18 +137,18 @@ static netdev_tx_t ipv8_xmit(struct sk_buff *skb, struct net_device *dev)
 		if (ipv8_dev_xmit_oif(dev_net(dev), skb, oif, iph->daddr_rn,
 				      nexthop_la, true) < 0) {
 			dev->stats.tx_dropped++;
-			atomic64_inc(&ipv8_stats.rx_dropped);
+			atomic64_inc(&st->rx_dropped);
 		}
 		return NETDEV_TX_OK;
 	}
 
-	atomic64_inc(&ipv8_stats.fwd_packets);
+	atomic64_inc(&st->fwd_packets);
 	kfree_skb(skb);
 	return NETDEV_TX_OK;
 
 drop:
 	dev->stats.tx_dropped++;
-	atomic64_inc(&ipv8_stats.rx_dropped);
+	atomic64_inc(&st->rx_dropped);
 	kfree_skb(skb);
 	return NETDEV_TX_OK;
 }
