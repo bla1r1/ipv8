@@ -141,6 +141,14 @@ sleep 1
 wait "$SRV_PID" || fail "e2e server"
 sleep 1
 
+echo "=== Running AF_INET8 SOCK_STREAM (TCP) echo test via tunnel ==="
+/sbin/ip netns exec hostB test_vm_e2e tcp-server 64513 10.0.0.2 7778 &
+TCP_SRV_PID=$!
+sleep 1
+/sbin/ip netns exec hostA test_vm_e2e tcp-client 64512 10.0.0.1 64513 10.0.0.2 7778 || fail "e2e tcp client"
+wait "$TCP_SRV_PID" || fail "e2e tcp server"
+sleep 1
+
 echo "=== Reading kernel stats via Generic Netlink ==="
 STATS_A="$(/sbin/ip netns exec hostA ipv8ctl stats)"
 STATS_B="$(/sbin/ip netns exec hostB ipv8ctl stats)"
@@ -180,6 +188,13 @@ NAT_SRV_PID=$!
 sleep 1
 /sbin/ip netns exec natA test_vm_e2e client 64512 10.0.0.1 64513 10.0.0.2 8888 || fail "native veth client"
 wait "$NAT_SRV_PID" || fail "native veth server"
+sleep 1
+
+/sbin/ip netns exec natB test_vm_e2e tcp-server 64513 10.0.0.2 8889 &
+NAT_TCP_PID=$!
+sleep 1
+/sbin/ip netns exec natA test_vm_e2e tcp-client 64512 10.0.0.1 64513 10.0.0.2 8889 || fail "native veth tcp client"
+wait "$NAT_TCP_PID" || fail "native veth tcp server"
 sleep 1
 
 # The native exchange must have produced fresh IPv8 traffic (tx_packets).

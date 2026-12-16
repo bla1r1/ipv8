@@ -32,9 +32,9 @@ static struct proto ipv8_proto = { .name = "IPV8", .owner = THIS_MODULE,
 				   .obj_size = sizeof(struct ipv8_sock) };
 static const struct proto_ops ipv8_dgram_ops;
 
-static __sum16 ipv8_udp_csum(__be32 srn, __be32 sla, __be32 drn, __be32 dla,
-			     unsigned int ulen, const struct sk_buff *skb,
-			     unsigned int uoff)
+__sum16 ipv8_l4_csum(__be32 srn, __be32 sla, __be32 drn, __be32 dla,
+		     u8 proto, unsigned int len, const struct sk_buff *skb,
+		     unsigned int off)
 {
 	struct {
 		__be32 srn;
@@ -47,12 +47,54 @@ static __sum16 ipv8_udp_csum(__be32 srn, __be32 sla, __be32 drn, __be32 dla,
 		.sla = sla,
 		.drn = drn,
 		.dla = dla,
-		.proto_len = htonl(((u32)IPPROTO_UDP << 16) | (u32)ulen),
+		.proto_len = htonl(((u32)proto << 16) | (u32)len),
 	};
 	__wsum csum = csum_partial(&ph, sizeof(ph), 0);
 
-	csum = skb_checksum(skb, uoff, ulen, csum);
+	csum = skb_checksum(skb, off, len, csum);
 	return csum_fold(csum);
+}
+
+bool ipv8_sock_addr_local_ok(struct net *net, __be32 rn, __be32 la)
+{
+	bool local;
+
+	if (ipv8_addr_count(net) == 0)
+		return true;
+	rcu_read_lock();
+	local = ipv8_addr_is_local(net, rn, la, -1);
+	rcu_read_unlock();
+	return local;
+}
+
+int ipv8_sock_xmit_skb(struct net *net, struct sk_buff *skb, __be32 drn,
+		       u8 mode, int oif, __be32 tun, __be32 nexthop_la)
+{
+	atomic64_inc(&ipv8_net_stats(net)->tx_packets);
+	atomic64_add(skb->len, &ipv8_net_stats(net)->tx_bytes);
+	skb_reset_network_header(skb);
+
+	if (tun)
+		return ipv8_tunnel_xmit(net, skb, tun);
+	if (mode == IPV8_FWD_VRF) {
+		skb->dev = ipv8_dev_get(net);
+		if (!skb->dev) {
+			kfree_skb(skb);
+			return -ENODEV;
+		}
+		ipv8_vrf_forward(skb, drn, oif);
+		return 0;
+	}
+	if (oif > 0)
+		return ipv8_dev_xmit_oif(net, skb, oif, drn, nexthop_la, true);
+
+	skb->dev = ipv8_dev_get(net);
+	if (!skb->dev) {
+		kfree_skb(skb);
+		return -ENODEV;
+	}
+	ipv8_rcv_skb(skb);
+	return 0;
 }
 
 static bool ipv8_busy_locked(struct sock *sk, __be16 port, __be32 rn, __be32 la)
@@ -92,6 +134,10 @@ static __be16 ipv8_new_port_locked(struct sock *sk, __be32 rn, __be32 la)
 static int ipv8_create(struct net *net, struct socket *sock, int proto, int kern)
 {
 	struct sock *sk;
+
+	if (sock->type == SOCK_STREAM)
+		return ipv8_tcp_create(net, sock, proto, kern);
+
 	if (sock->type == SOCK_DGRAM) {
 		if (proto != 0 && proto != IPPROTO_UDP)
 			return -EPROTONOSUPPORT;
@@ -337,46 +383,16 @@ static int ipv8_sendmsg(struct socket *sock, struct msghdr *msg, size_t len)
 		return -EFAULT;
 	}
 	if (uh) {
-		uh->check = ipv8_udp_csum(srn, sla, drn, dla,
-					  sizeof(*uh) + len,
-					  skb, IPV8_MIN_HDR_LEN);
+		uh->check = ipv8_l4_csum(srn, sla, drn, dla, IPPROTO_UDP,
+					 sizeof(*uh) + len, skb,
+					 IPV8_MIN_HDR_LEN);
 		if (!uh->check)
 			uh->check = CSUM_MANGLED_0;
 	}
-	atomic64_inc(&ipv8_net_stats(sock_net(sk))->tx_packets);
-	atomic64_add(skb->len, &ipv8_net_stats(sock_net(sk))->tx_bytes);
-	skb_reset_network_header(skb);
-	if (tun) {
-		err = ipv8_tunnel_xmit(sock_net(sk), skb, tun);
-		release_sock(sk);
-		return err < 0 ? err : (int)len;
-	}
-	if (mode == IPV8_FWD_VRF) {
-		skb->dev = ipv8_dev_get(sock_net(sk));
-		if (!skb->dev) {
-			kfree_skb(skb);
-			release_sock(sk);
-			return -ENODEV;
-		}
-		ipv8_vrf_forward(skb, drn, oif);
-		release_sock(sk);
-		return (int)len;
-	}
-	if (oif > 0) {
-		err = ipv8_dev_xmit_oif(sock_net(sk), skb, oif, drn,
-					nexthop_la, true);
-		release_sock(sk);
-		return err < 0 ? err : (int)len;
-	}
-	skb->dev = ipv8_dev_get(sock_net(sk));
-	if (!skb->dev) {
-		kfree_skb(skb);
-		release_sock(sk);
-		return -ENODEV;
-	}
-	ipv8_rcv_skb(skb);
+	err = ipv8_sock_xmit_skb(sock_net(sk), skb, drn, (u8)mode, oif, tun,
+				 nexthop_la);
 	release_sock(sk);
-	return (int)len;
+	return err < 0 ? err : (int)len;
 }
 
 static int ipv8_recvmsg(struct socket *sock, struct msghdr *msg, size_t len,
@@ -538,6 +554,9 @@ int ipv8_sock_rcv(struct net *net, struct sk_buff *skb,
 
 	ipv8_raw_deliver(net, skb, shim, ip4);
 
+	if (ip4->protocol == IPPROTO_TCP)
+		return ipv8_tcp_rcv(net, skb, shim, ip4, hlen);
+
 	if (ip4->protocol != IPPROTO_UDP)
 		return 1;
 	if (!pskb_may_pull(skb, hlen + sizeof(struct udphdr)))
@@ -549,8 +568,8 @@ int ipv8_sock_rcv(struct net *net, struct sk_buff *skb,
 	if (ulen < sizeof(*uh) || ulen > skb->len - hlen)
 		return 1;
 	if (uh->check &&
-	    ipv8_udp_csum(shim->saddr_rn, ip4->saddr, shim->daddr_rn,
-			  ip4->daddr, ulen, skb, hlen))
+	    ipv8_l4_csum(shim->saddr_rn, ip4->saddr, shim->daddr_rn,
+			 ip4->daddr, IPPROTO_UDP, ulen, skb, hlen))
 		return 1;
 
 	spin_lock_bh(&ipv8_sock_lock);
@@ -602,12 +621,19 @@ int ipv8_sock_init(void)
 
 	BUILD_BUG_ON(sizeof(struct ipv8_skb_cb) > sizeof(((struct sk_buff *)0)->cb));
 
-	err = proto_register(&ipv8_proto, 1);
+	err = ipv8_tcp_init();
 	if (err)
 		return err;
+
+	err = proto_register(&ipv8_proto, 1);
+	if (err) {
+		ipv8_tcp_exit();
+		return err;
+	}
 	err = sock_register(&ipv8_family);
 	if (err) {
 		proto_unregister(&ipv8_proto);
+		ipv8_tcp_exit();
 		return err;
 	}
 	return 0;
@@ -617,4 +643,5 @@ void ipv8_sock_exit(void)
 {
 	sock_unregister(AF_INET8);
 	proto_unregister(&ipv8_proto);
+	ipv8_tcp_exit();
 }

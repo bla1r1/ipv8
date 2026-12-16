@@ -246,5 +246,19 @@ void ipv8_sock_exit(void);
 int ipv8_sock_rcv(struct net *net, struct sk_buff *skb,
 		  const struct ipv8_shim *shim, const struct iphdr *ip4,
 		  unsigned int hlen);
+__sum16 ipv8_l4_csum(__be32 srn, __be32 sla, __be32 drn, __be32 dla,
+		     u8 proto, unsigned int len, const struct sk_buff *skb,
+		     unsigned int off);
+int ipv8_sock_xmit_skb(struct net *net, struct sk_buff *skb, __be32 drn,
+		       u8 mode, int oif, __be32 tun, __be32 nexthop_la);
+bool ipv8_sock_addr_local_ok(struct net *net, __be32 rn, __be32 la);
+
+/* kernel/ipv8_tcp.c */
+int ipv8_tcp_init(void);
+void ipv8_tcp_exit(void);
+int ipv8_tcp_create(struct net *net, struct socket *sock, int proto, int kern);
+int ipv8_tcp_rcv(struct net *net, struct sk_buff *skb,
+		 const struct ipv8_shim *shim, const struct iphdr *ip4,
+		 unsigned int hlen);
 
 #endif /* _IPV8_INTERNAL_H */

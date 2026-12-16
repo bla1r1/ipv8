@@ -14,6 +14,7 @@
 #include <linux/socket.h>
 #include <linux/percpu.h>
 #include <linux/sysctl.h>
+#include <linux/timer.h>
 #include <net/ip_tunnels.h>
 
 /*
@@ -109,5 +110,50 @@ ipv8_register_net_sysctl(struct net *net, const char *path,
 	return register_net_sysctl(net, path, table);
 #endif
 }
+
+/*
+ * Timer APIs: timer_delete_sync() replaced del_timer_sync() (6.2 / removed
+ * in 6.15), and timer_container_of() replaced from_timer() in 6.16.
+ */
+static inline int ipv8_timer_delete_sync(struct timer_list *t)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 2, 0)
+	return timer_delete_sync(t);
+#else
+	return del_timer_sync(t);
+#endif
+}
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0)
+#define ipv8_from_timer(var, cb_timer, field) \
+	timer_container_of(var, cb_timer, field)
+#else
+#define ipv8_from_timer(var, cb_timer, field) \
+	from_timer(var, cb_timer, field)
+#endif
+
+/*
+ * proto_ops->accept() replaced (int flags, bool kern) with
+ * (struct proto_accept_arg *arg) in Linux 6.10.
+ */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 10, 0)
+typedef struct proto_accept_arg *ipv8_accept_arg_t;
+#define IPV8_DEFINE_ACCEPT(fn, sock, newsock, arg) \
+	static int fn(struct socket *sock, struct socket *newsock, \
+		      struct proto_accept_arg *arg)
+static inline int ipv8_accept_flags(struct proto_accept_arg *arg)
+{
+	return arg->flags;
+}
+#else
+typedef int ipv8_accept_arg_t;
+#define IPV8_DEFINE_ACCEPT(fn, sock, newsock, arg) \
+	static int fn(struct socket *sock, struct socket *newsock, \
+		      int arg, bool kern)
+static inline int ipv8_accept_flags(int flags)
+{
+	return flags;
+}
+#endif
 
 #endif /* _IPV8_COMPAT_H */

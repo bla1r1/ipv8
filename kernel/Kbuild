@@ -1,3 +1,3 @@
 obj-m := ipv8.o
-ipv8-y := ipv8_main.o ipv8_fib.o ipv8_neigh.o ipv8_addr.o ipv8_dev.o ipv8_netlink.o ipv8_tunnel.o ipv8_sock.o ipv8_icmp.o
+ipv8-y := ipv8_main.o ipv8_fib.o ipv8_neigh.o ipv8_addr.o ipv8_dev.o ipv8_netlink.o ipv8_tunnel.o ipv8_sock.o ipv8_tcp.o ipv8_icmp.o
 ccflags-y := -I$(src)/../include

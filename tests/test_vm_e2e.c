@@ -5,6 +5,7 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -229,12 +230,159 @@ static int run_client(uint32_t rn, uint32_t la, uint32_t drn, uint32_t dla,
 	return 0;
 }
 
+static int run_tcp_server(uint32_t rn, uint32_t la, uint16_t port)
+{
+	struct sockaddr_in8 local, peer;
+	struct pollfd pfd;
+	socklen_t plen;
+	char buf[128];
+	ssize_t n;
+	int lfd, cfd;
+
+	lfd = socket(AF_INET8, SOCK_STREAM, 0);
+	if (lfd < 0) {
+		perror("socket(AF_INET8, SOCK_STREAM)");
+		return 1;
+	}
+
+	fill_addr(&local, rn, la, port);
+	if (bind(lfd, (struct sockaddr *)&local, sizeof(local)) < 0) {
+		perror("tcp bind");
+		close(lfd);
+		return 1;
+	}
+	if (listen(lfd, 4) < 0) {
+		perror("tcp listen");
+		close(lfd);
+		return 1;
+	}
+
+	pfd.fd = lfd;
+	pfd.events = POLLIN;
+	pfd.revents = 0;
+	if (poll(&pfd, 1, E2E_TIMEOUT * 1000) <= 0 || !(pfd.revents & POLLIN)) {
+		fprintf(stderr, "tcp server: poll accept timeout/error\n");
+		close(lfd);
+		return 1;
+	}
+
+	plen = sizeof(peer);
+	cfd = accept(lfd, (struct sockaddr *)&peer, &plen);
+	if (cfd < 0) {
+		perror("tcp accept");
+		close(lfd);
+		return 1;
+	}
+	if (set_rcv_timeout(cfd) < 0) {
+		perror("tcp SO_RCVTIMEO");
+		close(cfd);
+		close(lfd);
+		return 1;
+	}
+
+	n = recv(cfd, buf, sizeof(buf), 0);
+	if (n < 0 || (size_t)n != E2E_MSG_LEN ||
+	    memcmp(buf, E2E_MSG, E2E_MSG_LEN) != 0) {
+		fprintf(stderr, "tcp server: bad payload (%zd)\n", n);
+		close(cfd);
+		close(lfd);
+		return 1;
+	}
+	if (send(cfd, buf, (size_t)n, 0) != n) {
+		perror("tcp server send");
+		close(cfd);
+		close(lfd);
+		return 1;
+	}
+	/* Expect clean EOF after client shutdown(SHUT_WR). */
+	if (recv(cfd, buf, sizeof(buf), 0) != 0) {
+		fprintf(stderr, "tcp server: expected EOF\n");
+		close(cfd);
+		close(lfd);
+		return 1;
+	}
+	printf("tcp-server: echoed %zd bytes to %u-%u\n", n,
+	       (unsigned)ntohl((uint32_t)peer.sin8_rn),
+	       (unsigned)ntohl((uint32_t)peer.sin8_la));
+	close(cfd);
+	close(lfd);
+	return 0;
+}
+
+static int run_tcp_client(uint32_t rn, uint32_t la, uint32_t drn, uint32_t dla,
+			  uint16_t port)
+{
+	struct sockaddr_in8 local, peer, got;
+	socklen_t glen = sizeof(got);
+	char buf[128];
+	ssize_t n;
+	int fd;
+
+	fd = socket(AF_INET8, SOCK_STREAM, 0);
+	if (fd < 0) {
+		perror("socket(AF_INET8, SOCK_STREAM)");
+		return 1;
+	}
+	if (rn || la) {
+		fill_addr(&local, rn, la, 0);
+		if (bind(fd, (struct sockaddr *)&local, sizeof(local)) < 0) {
+			perror("tcp client bind");
+			close(fd);
+			return 1;
+		}
+	}
+	if (set_rcv_timeout(fd) < 0) {
+		perror("tcp client SO_RCVTIMEO");
+		close(fd);
+		return 1;
+	}
+
+	fill_addr(&peer, drn, dla, port);
+	if (connect(fd, (struct sockaddr *)&peer, sizeof(peer)) < 0) {
+		perror("tcp connect");
+		close(fd);
+		return 1;
+	}
+	if (getpeername(fd, (struct sockaddr *)&got, &glen) < 0 ||
+	    got.sin8_rn != htonl(drn) || got.sin8_la != htonl(dla)) {
+		fprintf(stderr, "tcp client: getpeername mismatch\n");
+		close(fd);
+		return 1;
+	}
+	if (send(fd, E2E_MSG, E2E_MSG_LEN, 0) != (ssize_t)E2E_MSG_LEN) {
+		perror("tcp client send");
+		close(fd);
+		return 1;
+	}
+	n = recv(fd, buf, sizeof(buf), 0);
+	if (n != (ssize_t)E2E_MSG_LEN || memcmp(buf, E2E_MSG, E2E_MSG_LEN) != 0) {
+		fprintf(stderr, "tcp client: echo mismatch (%zd)\n", n);
+		close(fd);
+		return 1;
+	}
+	if (shutdown(fd, SHUT_WR) < 0) {
+		perror("tcp client shutdown");
+		close(fd);
+		return 1;
+	}
+	printf("tcp-client: echo verified (%zd bytes from %u-%u)\n", n,
+	       (unsigned)ntohl((uint32_t)got.sin8_rn),
+	       (unsigned)ntohl((uint32_t)got.sin8_la));
+	close(fd);
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	uint32_t rn = 0, la = 0, drn = 0, dla = 0;
 	uint16_t port = 0;
+	int is_tcp = 0;
 
-	if (argc == 5 && !strcmp(argv[1], "server")) {
+	if (argc >= 2 && (!strcmp(argv[1], "server") ||
+			  !strcmp(argv[1], "tcp-server"))) {
+		is_tcp = !strcmp(argv[1], "tcp-server");
+		if (argc != 5)
+			goto usage;
 		if (!parse_u32(argv[2], &rn)) {
 			fprintf(stderr, "bad rn '%s'\n", argv[2]);
 			return 1;
@@ -247,10 +395,15 @@ int main(int argc, char **argv)
 			fprintf(stderr, "bad port '%s'\n", argv[4]);
 			return 1;
 		}
-		return run_server(rn, la, port);
+		return is_tcp ? run_tcp_server(rn, la, port) :
+				run_server(rn, la, port);
 	}
 
-	if (argc == 7 && !strcmp(argv[1], "client")) {
+	if (argc >= 2 && (!strcmp(argv[1], "client") ||
+			  !strcmp(argv[1], "tcp-client"))) {
+		is_tcp = !strcmp(argv[1], "tcp-client");
+		if (argc != 7)
+			goto usage;
 		if (!parse_u32(argv[2], &rn) || !parse_la(argv[3], &la) ||
 		    !parse_u32(argv[4], &drn) || !parse_la(argv[5], &dla) ||
 		    !parse_port(argv[6], &port)) {
@@ -258,13 +411,15 @@ int main(int argc, char **argv)
 				argv[2], argv[3], argv[4], argv[5], argv[6]);
 			return 1;
 		}
-		return run_client(rn, la, drn, dla, port);
+		return is_tcp ? run_tcp_client(rn, la, drn, dla, port) :
+				run_client(rn, la, drn, dla, port);
 	}
 
+usage:
 	fprintf(stderr,
 		"usage:\n"
-		"  %s server <local_rn> <local_la> <port>\n"
-		"  %s client <local_rn> <local_la> <remote_rn> <remote_la> <port>\n",
+		"  %s [server|tcp-server] <local_rn> <local_la> <port>\n"
+		"  %s [client|tcp-client] <local_rn> <local_la> <remote_rn> <remote_la> <port>\n",
 		argv[0], argv[0]);
 	return 1;
 }
