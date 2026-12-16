@@ -54,6 +54,12 @@ mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 exec </dev/console >/dev/console 2>&1
 
+mkdir -p /sys/kernel/debug
+mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null || true
+if [ -w /sys/kernel/debug/kmemleak ]; then
+  echo clear > /sys/kernel/debug/kmemleak
+fi
+
 ip link set lo up
 ip addr replace 127.0.0.1/8 dev lo
 
@@ -221,10 +227,22 @@ ipv8ctl addr add 127.1.0.1-10.0.0.1/24 dev ipv80 || { echo "=== VM_TEST_FAIL: re
 rmmod ipv8 || { echo "=== VM_TEST_FAIL: reload rmmod ==="; poweroff -f; }
 
 echo "=== Kernel dmesg (ipv8) ==="
-dmesg | grep -E "ipv8|BUG:|WARNING:|Call Trace|Oops" || true
+dmesg | grep -E "ipv8|BUG:|WARNING:|Call Trace|Oops|KASAN|lockdep|possible circular" || true
 
-if dmesg | grep -qE "BUG:|WARNING:|Call Trace|Oops"; then
+KMEMLEAK_OUT=""
+if [ -r /sys/kernel/debug/kmemleak ]; then
+  echo scan > /sys/kernel/debug/kmemleak
+  KMEMLEAK_OUT="$(grep -E "ipv8|unreferenced object" /sys/kernel/debug/kmemleak || true)"
+  if [ -n "$KMEMLEAK_OUT" ]; then
+    echo "=== KMEMLEAK ==="
+    cat /sys/kernel/debug/kmemleak
+  fi
+fi
+
+if dmesg | grep -qE "BUG:|WARNING:|Call Trace|Oops|KASAN:|possible circular|inconsistent lock state"; then
   echo "=== VM_TEST_FAIL: kernel warning/oops in dmesg ==="
+elif [ -n "$KMEMLEAK_OUT" ]; then
+  echo "=== VM_TEST_FAIL: kmemleak detected ==="
 elif [ "${RX:-0}" -ge 4 ] && [ "${V4:-0}" -ge 1 ] && [ "${FWD:-0}" -ge 1 ] && [ "${RTUN:-0}" -ge 3 ] && [ "${TTUN:-0}" -ge 2 ] && [ "${TX:-0}" -ge 1 ]; then
   echo "=== VM_TEST_PASS ==="
 else

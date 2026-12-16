@@ -69,14 +69,14 @@ static inline void ipv8_dev_free_tstats(struct net_device *dev)
 }
 
 /*
- * iptunnel_xmit(): Linux 6.10 added the trailing @ipcb_flags argument.
+ * iptunnel_xmit(): Linux 6.13 added the trailing @ipcb_flags argument.
  */
 static inline void ipv8_iptunnel_xmit(struct sock *sk, struct rtable *rt,
 				      struct sk_buff *skb, __be32 src,
 				      __be32 dst, u8 proto, u8 tos, u8 ttl,
 				      __be16 df, bool xnet)
 {
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 10, 0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
 	iptunnel_xmit(sk, rt, skb, src, dst, proto, tos, ttl, df, xnet, 0);
 #else
 	iptunnel_xmit(sk, rt, skb, src, dst, proto, tos, ttl, df, xnet);
@@ -88,8 +88,10 @@ static inline void ipv8_iptunnel_xmit(struct sock *sk, struct rtable *rt,
  */
 static inline void ipv8_dev_set_netns_immutable(struct net_device *dev)
 {
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
 	dev->netns_immutable = true;
+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
+	dev->netns_local = true;
 #else
 	dev->features |= NETIF_F_NETNS_LOCAL;
 #endif

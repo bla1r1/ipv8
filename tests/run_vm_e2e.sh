@@ -18,7 +18,9 @@ for f in "$KERNEL" "$KO" "$CTL" "$E2E"; do
   fi
 done
 
-if [[ -f "$VETH" ]]; then
+if [[ -n "${VM_VETH_KO:-}" && -f "${VM_VETH_KO:-}" ]]; then
+  VETH_SRC="$VM_VETH_KO"
+elif [[ -f "$VETH" ]]; then
   VETH_SRC="$VETH"
 elif [[ -f "$VETH_DIR.ko" ]]; then
   VETH_SRC="$VETH_DIR.ko"
@@ -76,6 +78,11 @@ export PATH=/bin:/sbin
 mount -t devtmpfs devtmpfs /dev
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
+mkdir -p /sys/kernel/debug
+mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null || true
+if [ -w /sys/kernel/debug/kmemleak ]; then
+  echo clear > /sys/kernel/debug/kmemleak
+fi
 exec </dev/console >/dev/console 2>&1
 
 fail() { echo "=== VM_E2E_FAIL: $1 ==="; poweroff -f; }
@@ -292,10 +299,22 @@ echo "=== Unloading ipv8.ko ==="
 rmmod ipv8 || fail "rmmod ipv8"
 
 echo "=== Kernel dmesg (ipv8) ==="
-dmesg | grep -E "ipv8|BUG:|WARNING:|Call Trace|Oops" || true
+dmesg | grep -E "ipv8|BUG:|WARNING:|Call Trace|Oops|KASAN|lockdep|possible circular" || true
 
-if dmesg | grep -qE "BUG:|WARNING:|Call Trace|Oops"; then
+KMEMLEAK_OUT=""
+if [ -r /sys/kernel/debug/kmemleak ]; then
+  echo scan > /sys/kernel/debug/kmemleak
+  KMEMLEAK_OUT="$(grep -E "ipv8" /sys/kernel/debug/kmemleak || true)"
+  if [ -n "$KMEMLEAK_OUT" ]; then
+    echo "=== KMEMLEAK ==="
+    cat /sys/kernel/debug/kmemleak
+  fi
+fi
+
+if dmesg | grep -qE "BUG:|WARNING:|Call Trace|Oops|KASAN:|possible circular|inconsistent lock state"; then
   echo "=== VM_E2E_FAIL: kernel warning/oops in dmesg ==="
+elif [ -n "$KMEMLEAK_OUT" ]; then
+  echo "=== VM_E2E_FAIL: kmemleak detected ==="
 elif [ "${TTUN:-0}" -ge 2 ] && [ "${RTUN:-0}" -ge 2 ] && [ "${NATIVE:-0}" -ge 1 ]; then
   echo "=== VM_E2E_PASS ==="
 else
