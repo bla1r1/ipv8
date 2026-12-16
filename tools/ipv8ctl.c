@@ -34,6 +34,8 @@ static void usage(void)
 		"  ipv8ctl neigh del <RN-LA> [dev <ifname>]\n"
 		"  ipv8ctl neigh get <RN-LA> [dev <ifname>]\n"
 		"  ipv8ctl neigh list\n"
+		"  ipv8ctl dev set <ifname> outside on|off\n"
+		"  ipv8ctl monitor [count]\n"
 		"  ipv8ctl stats\n");
 }
 
@@ -204,7 +206,39 @@ static void nl_for_each_attr(const char *buf, size_t len,
 struct fam_ctx {
 	uint16_t id;
 	bool found;
+	uint32_t mcast_id;
+	bool has_mcast;
 };
+
+static void mcast_grp_cb(const char *data, size_t len, struct fam_ctx *f)
+{
+	size_t off = 0;
+	const char *name = NULL;
+	uint32_t id = 0;
+	bool got_id = false;
+
+	while (off + NLA_HDRLEN <= len) {
+		const struct nlattr *a = (const struct nlattr *)(data + off);
+		const char *val = data + off + NLA_HDRLEN;
+		size_t vlen;
+
+		if (a->nla_len < NLA_HDRLEN || off + a->nla_len > len)
+			break;
+		vlen = a->nla_len - NLA_HDRLEN;
+		if (a->nla_type == CTRL_ATTR_MCAST_GRP_NAME && vlen > 0)
+			name = val;
+		else if (a->nla_type == CTRL_ATTR_MCAST_GRP_ID &&
+			 vlen >= sizeof(uint32_t)) {
+			memcpy(&id, val, sizeof(id));
+			got_id = true;
+		}
+		off += NLA_ALIGN(a->nla_len);
+	}
+	if (name && got_id && !strcmp(name, IPV8_MCGRP_EVENTS)) {
+		f->mcast_id = id;
+		f->has_mcast = true;
+	}
+}
 
 static void fam_cb(uint16_t type, const void *data, size_t len, void *ctx)
 {
@@ -213,10 +247,23 @@ static void fam_cb(uint16_t type, const void *data, size_t len, void *ctx)
 	if (type == CTRL_ATTR_FAMILY_ID && len >= sizeof(uint16_t)) {
 		f->id = *(const uint16_t *)data;
 		f->found = true;
+	} else if (type == CTRL_ATTR_MCAST_GROUPS) {
+		size_t off = 0;
+		const char *p = data;
+
+		while (off + NLA_HDRLEN <= len) {
+			const struct nlattr *a = (const struct nlattr *)(p + off);
+
+			if (a->nla_len < NLA_HDRLEN || off + a->nla_len > len)
+				break;
+			mcast_grp_cb(p + off + NLA_HDRLEN,
+				     a->nla_len - NLA_HDRLEN, f);
+			off += NLA_ALIGN(a->nla_len);
+		}
 	}
 }
 
-static int genl_family_id(int fd)
+static int genl_family_info(int fd, uint32_t *mcast_id)
 {
 	char buf[NL_BUF];
 	struct nlmsghdr *n = msg_init(buf, GENL_ID_CTRL, CTRL_CMD_GETFAMILY);
@@ -235,7 +282,14 @@ static int genl_family_id(int fd)
 		fprintf(stderr, "ipv8ctl: family '%s' not found\n", IPV8_GENL_NAME);
 		return -1;
 	}
+	if (mcast_id)
+		*mcast_id = f.has_mcast ? f.mcast_id : 0;
 	return f.id;
+}
+
+static int genl_family_id(int fd)
+{
+	return genl_family_info(fd, NULL);
 }
 
 /* --- Subcommands -------------------------------------------------------- */
@@ -1023,6 +1077,118 @@ static int cmd_addr_list(int fd, uint16_t fam)
 	}
 }
 
+static int cmd_dev_set(int fd, uint16_t fam, int argc, char **argv)
+{
+	char buf[NL_BUF];
+	struct nlmsghdr *n;
+	uint32_t ifindex, flags = 0;
+
+	if (argc != 3 || strcmp(argv[1], "outside") != 0) {
+		fprintf(stderr, "usage: ipv8ctl dev set <ifname> outside on|off\n");
+		return -1;
+	}
+	ifindex = if_nametoindex(argv[0]);
+	if (!ifindex) {
+		fprintf(stderr, "ipv8ctl: unknown device '%s'\n", argv[0]);
+		return -1;
+	}
+	if (!strcmp(argv[2], "on"))
+		flags |= IPV8_IF_F_OUTSIDE;
+	else if (strcmp(argv[2], "off") != 0) {
+		fprintf(stderr, "ipv8ctl: expected on|off, got '%s'\n", argv[2]);
+		return -1;
+	}
+
+	n = msg_init(buf, fam, IPV8_CMD_DEV_SET);
+	n->nlmsg_flags |= NLM_F_ACK;
+	add_u32(n, IPV8_ATTR_IFINDEX, ifindex);
+	add_u32(n, IPV8_ATTR_FLAGS, flags);
+	if (nl_send(fd, n))
+		return -1;
+	if (nl_recv(fd, n->nlmsg_seq, buf, sizeof(buf)) < 0)
+		return -1;
+	printf("dev %s outside %s: ok\n", argv[0], argv[2]);
+	return 0;
+}
+
+struct miss_row {
+	uint32_t rn;
+	uint32_t la;
+};
+
+static void miss_attr_cb(uint16_t type, const void *data, size_t len, void *ctx)
+{
+	struct miss_row *m = ctx;
+	uint32_t v;
+
+	if (len < sizeof(v))
+		return;
+	memcpy(&v, data, sizeof(v));
+	if (type == IPV8_ATTR_RN)
+		m->rn = ntohl(v);
+	else if (type == IPV8_ATTR_LA)
+		m->la = ntohl(v);
+}
+
+static int cmd_monitor(int fd, uint16_t fam, uint32_t mcast_id,
+		       int argc, char **argv)
+{
+	unsigned long limit = 0, seen = 0;
+	char buf[NL_BUF];
+
+	if (!mcast_id) {
+		fprintf(stderr, "ipv8ctl: '%s' multicast group not found\n",
+			IPV8_MCGRP_EVENTS);
+		return -1;
+	}
+	if (argc >= 1) {
+		limit = strtoul(argv[0], NULL, 10);
+		if (!limit) {
+			fprintf(stderr, "ipv8ctl: bad count '%s'\n", argv[0]);
+			return -1;
+		}
+	}
+	if (setsockopt(fd, SOL_NETLINK, NETLINK_ADD_MEMBERSHIP,
+		       &mcast_id, sizeof(mcast_id)) < 0) {
+		fprintf(stderr, "ipv8ctl: NETLINK_ADD_MEMBERSHIP: %s\n",
+			strerror(errno));
+		return -1;
+	}
+
+	for (;;) {
+		struct nlmsghdr *h;
+		unsigned int rlen;
+		ssize_t r = recv(fd, buf, sizeof(buf), 0);
+
+		if (r < 0) {
+			fprintf(stderr, "ipv8ctl: recv: %s\n", strerror(errno));
+			return -1;
+		}
+		rlen = (unsigned int)r;
+		for (h = (struct nlmsghdr *)buf; NLMSG_OK(h, rlen);
+		     h = NLMSG_NEXT(h, rlen)) {
+			const struct genlmsghdr *g;
+			struct miss_row m = {0};
+			char loc[IPV8_ADDR_STR_MAX];
+
+			if (h->nlmsg_type != fam ||
+			    h->nlmsg_len < NLMSG_HDRLEN + GENL_HDRLEN)
+				continue;
+			g = (const struct genlmsghdr *)NLMSG_DATA(h);
+			if (g->cmd != IPV8_CMD_RN_MISS)
+				continue;
+			nl_for_each_attr((const char *)h, h->nlmsg_len,
+					 miss_attr_cb, &m);
+			ipv8_addr_format(loc, sizeof(loc), m.rn, m.la);
+			printf("rn-miss %s\n", loc);
+			fflush(stdout);
+			seen++;
+			if (limit && seen >= limit)
+				return 0;
+		}
+	}
+}
+
 int main(int argc, char **argv)
 {
 	int fd, fam, rc;
@@ -1076,7 +1242,17 @@ int main(int argc, char **argv)
 		rc = cmd_addr_add(fd, (uint16_t)fam, argc - 3, argv + 3);
 	else if (!strcmp(argv[1], "addr") && argc >= 4 && !strcmp(argv[2], "del"))
 		rc = cmd_addr_del(fd, (uint16_t)fam, argc - 3, argv + 3);
-	else if (!strcmp(argv[1], "stats") && argc == 2)
+	else if (!strcmp(argv[1], "dev") && argc >= 4 && !strcmp(argv[2], "set"))
+		rc = cmd_dev_set(fd, (uint16_t)fam, argc - 3, argv + 3);
+	else if (!strcmp(argv[1], "monitor")) {
+		uint32_t mcast_id = 0;
+
+		if (genl_family_info(fd, &mcast_id) < 0)
+			rc = -1;
+		else
+			rc = cmd_monitor(fd, (uint16_t)fam, mcast_id,
+					 argc - 2, argv + 2);
+	} else if (!strcmp(argv[1], "stats") && argc == 2)
 		rc = cmd_stats(fd, (uint16_t)fam);
 	else {
 		usage();

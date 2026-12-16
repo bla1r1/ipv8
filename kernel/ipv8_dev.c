@@ -21,6 +21,89 @@ struct ipv8_net {
 	int ip_forward;
 };
 
+struct ipv8_if_policy {
+	struct list_head list;
+	struct rcu_head rcu;
+	const struct net *net;
+	int ifindex;
+	u32 flags;
+};
+
+static LIST_HEAD(ipv8_if_pol_list);
+static DEFINE_SPINLOCK(ipv8_if_pol_lock);
+
+int ipv8_dev_set_flags(const struct net *net, int ifindex, u32 flags)
+{
+	struct ipv8_if_policy *pol, *cur;
+	unsigned long irq_flags;
+
+	if (!net || ifindex <= 0 || (flags & ~IPV8_IF_F_OUTSIDE))
+		return -EINVAL;
+
+	pol = kzalloc(sizeof(*pol), GFP_KERNEL);
+	if (!pol)
+		return -ENOMEM;
+	pol->net = net;
+	pol->ifindex = ifindex;
+	pol->flags = flags;
+
+	spin_lock_irqsave(&ipv8_if_pol_lock, irq_flags);
+	list_for_each_entry(cur, &ipv8_if_pol_list, list) {
+		if (net_eq(cur->net, net) && cur->ifindex == ifindex) {
+			list_del_rcu(&cur->list);
+			kfree_rcu(cur, rcu);
+			break;
+		}
+	}
+	if (flags)
+		list_add_rcu(&pol->list, &ipv8_if_pol_list);
+	spin_unlock_irqrestore(&ipv8_if_pol_lock, irq_flags);
+
+	if (!flags)
+		kfree(pol);
+	return 0;
+}
+
+bool ipv8_dev_is_outside(const struct net *net, int ifindex)
+{
+	struct ipv8_if_policy *cur;
+	bool outside = false;
+
+	if (!net || ifindex <= 0)
+		return false;
+
+	rcu_read_lock();
+	list_for_each_entry_rcu(cur, &ipv8_if_pol_list, list) {
+		if (net_eq(cur->net, net) && cur->ifindex == ifindex) {
+			outside = (cur->flags & IPV8_IF_F_OUTSIDE) != 0;
+			break;
+		}
+	}
+	rcu_read_unlock();
+	return outside;
+}
+
+static void ipv8_if_pol_flush(const struct net *net, int ifindex)
+{
+	struct ipv8_if_policy *cur, *tmp;
+	unsigned long irq_flags;
+	bool removed = false;
+
+	spin_lock_irqsave(&ipv8_if_pol_lock, irq_flags);
+	list_for_each_entry_safe(cur, tmp, &ipv8_if_pol_list, list) {
+		if (net && !net_eq(cur->net, net))
+			continue;
+		if (ifindex > 0 && cur->ifindex != ifindex)
+			continue;
+		list_del_rcu(&cur->list);
+		kfree_rcu(cur, rcu);
+		removed = true;
+	}
+	spin_unlock_irqrestore(&ipv8_if_pol_lock, irq_flags);
+	if (!net && removed)
+		rcu_barrier();
+}
+
 static int ipv8_zero;
 static int ipv8_one = 1;
 static unsigned int ipv8_net_id;
@@ -107,6 +190,16 @@ int ipv8_dev_xmit_oif(struct net *net, struct sk_buff *skb, int oif,
 
 	if (oif <= 0)
 		return -EINVAL;
+
+	if (ipv8_dev_is_outside(net, oif) && pskb_may_pull(skb, IPV8_SHIM_LEN)) {
+		const struct ipv8_shim *shim = ipv8_shim_hdr(skb);
+
+		if (ipv8_rn_is_border_blocked(shim->saddr_rn) ||
+		    ipv8_rn_is_border_blocked(shim->daddr_rn)) {
+			kfree_skb(skb);
+			return -EACCES;
+		}
+	}
 
 	rcu_read_lock();
 	out = dev_get_by_index_rcu(net, oif);
@@ -398,6 +491,7 @@ static void __net_exit ipv8_dev_net_exit(struct net *net)
 	ipv8_addr_flush_net(net);
 	ipv8_arp_flush_net(net);
 	ipv8_frag_flush_net(net);
+	ipv8_if_pol_flush(net, 0);
 	ipv8_neigh_flush_net(net);
 	ipv8_fib_flush_net(net);
 }
@@ -418,6 +512,7 @@ static int ipv8_netdev_event(struct notifier_block *nb, unsigned long event,
 	if (event == NETDEV_UNREGISTER) {
 		ipv8_fib_flush_oif(net, dev->ifindex);
 		ipv8_arp_flush_oif(net, dev->ifindex);
+		ipv8_if_pol_flush(net, dev->ifindex);
 		ipv8_neigh_flush_oif(net, dev->ifindex);
 		ipv8_addr_flush_oif(net, dev->ifindex);
 	}
@@ -448,4 +543,5 @@ void ipv8_dev_exit(void)
 {
 	unregister_netdevice_notifier(&ipv8_netdev_notifier);
 	unregister_pernet_device(&ipv8_dev_net_ops);
+	ipv8_if_pol_flush(NULL, 0);
 }

@@ -198,6 +198,34 @@ int ipv8_icmp_rcv(struct net *net, struct sk_buff *skb,
 	shim = ipv8_shim_hdr(skb);
 	ip4 = ipv8_inner_ip4(skb);
 	oic = (struct icmphdr *)(skb->data + hlen);
+	if (oic->type == ICMP_DEST_UNREACH && oic->code == ICMP_FRAG_NEEDED) {
+		unsigned int qoff = hlen + sizeof(*oic);
+
+		if (pskb_may_pull(skb, qoff + IPV8_MIN_HDR_LEN + 4)) {
+			const struct ipv8_shim *qs =
+				(const struct ipv8_shim *)(skb->data + qoff);
+			const struct iphdr *qip =
+				(const struct iphdr *)(skb->data + qoff +
+						       IPV8_SHIM_LEN);
+			unsigned int qhlen = qoff + IPV8_SHIM_LEN +
+					     qip->ihl * 4;
+
+			if (qip->version == 4 && qip->ihl >= 5 &&
+			    qip->protocol == IPPROTO_TCP &&
+			    pskb_may_pull(skb, qhlen + 4)) {
+				const __be16 *ports =
+					(const __be16 *)(skb->data + qhlen);
+				u16 mtu = ntohs(((const struct icmphdr *)
+						 (skb->data + hlen))->un.frag.mtu);
+
+				ipv8_tcp_pmtu_update(net, qs->daddr_rn,
+						     qip->daddr, ports[1],
+						     qs->saddr_rn, qip->saddr,
+						     ports[0], mtu);
+			}
+		}
+		return -ENOENT;
+	}
 	if (oic->type != ICMP_ECHO)
 		return -ENOENT;
 	rcu_read_lock();

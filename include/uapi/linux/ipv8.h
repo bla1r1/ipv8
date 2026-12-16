@@ -79,10 +79,14 @@ enum {
 	IPV8_CMD_NEIGH_LIST,	/* dumpit: dump the neighbor cache */
 	IPV8_CMD_ADDR_LIST,	/* dumpit: dump local interface addresses */
 	IPV8_CMD_RN_MISS,	/* multicast event: RN route miss (DNS8 upcall) */
+	IPV8_CMD_DEV_SET,	/* set per-interface policy flags (outside) */
 	__IPV8_CMD_MAX
 };
 
 #define IPV8_CMD_MAX		(__IPV8_CMD_MAX - 1)
+
+/* Interface policy flags (IPV8_ATTR_FLAGS in IPV8_CMD_DEV_SET) */
+#define IPV8_IF_F_OUTSIDE	0x1u	/* outside/border: block 127.x/222.x */
 
 /* Generic Netlink attributes */
 enum {

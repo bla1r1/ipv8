@@ -12,6 +12,7 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <stdint.h>
+#include <sys/ioctl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,6 +23,7 @@
 #define E2E_MSG		"ipv8-e2e-payload"
 #define E2E_MSG_LEN	(sizeof(E2E_MSG) - 1)
 #define E2E_TIMEOUT	5
+#define E2E_STREAM_LEN	65536u
 
 /* Locators used by the VM topology: hostA = 64512-10.0.0.1, hostB = 64513-10.0.0.2 */
 #define E2E_RN_A	64512u
@@ -653,6 +655,146 @@ static int run_v8_pmtud_df(const char *ifname, const char *dst_mac_str,
 	return 0;
 }
 
+static int run_tcp_stream_srv(uint32_t rn, uint32_t la, uint16_t port)
+{
+	struct sockaddr_in8 local, peer;
+	struct pollfd pfd;
+	socklen_t plen = sizeof(peer);
+	uint8_t *buf;
+	size_t total = 0;
+	int lfd, cfd, avail = 0;
+
+	buf = malloc(E2E_STREAM_LEN);
+	if (!buf)
+		return 1;
+	lfd = socket(AF_INET8, SOCK_STREAM, 0);
+	if (lfd < 0) {
+		free(buf);
+		return 1;
+	}
+	fill_addr(&local, rn, la, port);
+	if (bind(lfd, (struct sockaddr *)&local, sizeof(local)) < 0 ||
+	    listen(lfd, 4) < 0) {
+		close(lfd);
+		free(buf);
+		return 1;
+	}
+	pfd.fd = lfd;
+	pfd.events = POLLIN;
+	if (poll(&pfd, 1, E2E_TIMEOUT * 1000) <= 0) {
+		close(lfd);
+		free(buf);
+		return 1;
+	}
+	cfd = accept(lfd, (struct sockaddr *)&peer, &plen);
+	if (cfd < 0 || set_rcv_timeout(cfd) < 0) {
+		if (cfd >= 0)
+			close(cfd);
+		close(lfd);
+		free(buf);
+		return 1;
+	}
+	while (total < E2E_STREAM_LEN) {
+		ssize_t n = recv(cfd, buf + total, E2E_STREAM_LEN - total, 0);
+
+		if (n <= 0)
+			break;
+		total += (size_t)n;
+	}
+	if (ioctl(cfd, FIONREAD, &avail) < 0) {
+		perror("FIONREAD");
+		close(cfd);
+		close(lfd);
+		free(buf);
+		return 1;
+	}
+	if (total != E2E_STREAM_LEN) {
+		fprintf(stderr, "tcp-stream-srv: got %zu/%u\n",
+			total, (unsigned)E2E_STREAM_LEN);
+		close(cfd);
+		close(lfd);
+		free(buf);
+		return 1;
+	}
+	for (size_t i = 0; i < total; i++) {
+		if (buf[i] != (uint8_t)(i & 0xffu)) {
+			fprintf(stderr, "tcp-stream-srv: byte %zu mismatch\n", i);
+			close(cfd);
+			close(lfd);
+			free(buf);
+			return 1;
+		}
+	}
+	if (send(cfd, "OK", 2, 0) != 2) {
+		close(cfd);
+		close(lfd);
+		free(buf);
+		return 1;
+	}
+	printf("tcp-stream-srv: verified %zu bytes (45+ MSS segments)\n", total);
+	close(cfd);
+	close(lfd);
+	free(buf);
+	return 0;
+}
+
+static int run_tcp_stream_cli(uint32_t rn, uint32_t la, uint32_t drn,
+			      uint32_t dla, uint16_t port)
+{
+	struct sockaddr_in8 local, peer;
+	uint8_t *buf;
+	char ack[4];
+	size_t sent = 0;
+	int fd;
+
+	buf = malloc(E2E_STREAM_LEN);
+	if (!buf)
+		return 1;
+	for (size_t i = 0; i < E2E_STREAM_LEN; i++)
+		buf[i] = (uint8_t)(i & 0xffu);
+
+	fd = socket(AF_INET8, SOCK_STREAM, 0);
+	if (fd < 0) {
+		free(buf);
+		return 1;
+	}
+	fill_addr(&local, rn, la, 0);
+	if (bind(fd, (struct sockaddr *)&local, sizeof(local)) < 0 ||
+	    set_rcv_timeout(fd) < 0) {
+		close(fd);
+		free(buf);
+		return 1;
+	}
+	fill_addr(&peer, drn, dla, port);
+	if (connect(fd, (struct sockaddr *)&peer, sizeof(peer)) < 0) {
+		perror("tcp-stream connect");
+		close(fd);
+		free(buf);
+		return 1;
+	}
+	while (sent < E2E_STREAM_LEN) {
+		ssize_t n = send(fd, buf + sent, E2E_STREAM_LEN - sent, 0);
+
+		if (n <= 0) {
+			perror("tcp-stream send");
+			close(fd);
+			free(buf);
+			return 1;
+		}
+		sent += (size_t)n;
+	}
+	if (recv(fd, ack, 2, 0) != 2 || memcmp(ack, "OK", 2) != 0) {
+		fprintf(stderr, "tcp-stream-cli: missing ack\n");
+		close(fd);
+		free(buf);
+		return 1;
+	}
+	printf("tcp-stream-cli: sent & verified %zu bytes\n", sent);
+	close(fd);
+	free(buf);
+	return 0;
+}
+
 static int run_v8_pmtud_probe(uint32_t rn, uint32_t la, uint32_t drn,
 			      uint32_t dla)
 {
@@ -831,11 +973,26 @@ int main(int argc, char **argv)
 		return run_v8_pmtud_probe(rn, la, drn, dla);
 	}
 
+	if (argc == 5 && !strcmp(argv[1], "tcp-stream-srv")) {
+		if (!parse_u32(argv[2], &rn) || !parse_la(argv[3], &la) ||
+		    !parse_port(argv[4], &port))
+			return 1;
+		return run_tcp_stream_srv(rn, la, port);
+	}
+
+	if (argc == 7 && !strcmp(argv[1], "tcp-stream-cli")) {
+		if (!parse_u32(argv[2], &rn) || !parse_la(argv[3], &la) ||
+		    !parse_u32(argv[4], &drn) || !parse_la(argv[5], &dla) ||
+		    !parse_port(argv[6], &port))
+			return 1;
+		return run_tcp_stream_cli(rn, la, drn, dla, port);
+	}
+
 usage:
 	fprintf(stderr,
 		"usage:\n"
-		"  %s [server|tcp-server] <local_rn> <local_la> <port>\n"
-		"  %s [client|tcp-client|v8-send] <local_rn> <local_la> <remote_rn> <remote_la> <port>\n"
+		"  %s [server|tcp-server|tcp-stream-srv] <local_rn> <local_la> <port>\n"
+		"  %s [client|tcp-client|tcp-stream-cli|v8-send] <local_rn> <local_la> <remote_rn> <remote_la> <port>\n"
 		"  %s v4-server <local_la> <port>\n",
 		argv[0], argv[0], argv[0]);
 	return 1;

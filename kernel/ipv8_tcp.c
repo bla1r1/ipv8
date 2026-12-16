@@ -9,6 +9,8 @@
 #include <linux/timer.h>
 #include <linux/capability.h>
 #include <linux/poll.h>
+#include <linux/sockios.h>
+#include <asm/ioctls.h>
 #include <net/sock.h>
 #include <net/tcp.h>
 #include <net/tcp_states.h>
@@ -24,9 +26,11 @@
 struct ipv8_tcp_rtx_cb {
 	u32 seq;
 	u32 end_seq;
+	bool fin;
 };
 
 #define IPV8_RTX_CB(s) ((struct ipv8_tcp_rtx_cb *)(s)->cb)
+#define IPV8_TCP_OFO_MAX	16u
 
 struct ipv8_tcp_sock {
 	struct sock sk;
@@ -43,6 +47,7 @@ struct ipv8_tcp_sock {
 	u32 rcv_wnd;
 	u16 mss;
 	u8 rtx_count;
+	u8 dup_acks;
 	bool nodelay;
 
 	struct list_head accept_q;
@@ -51,6 +56,7 @@ struct ipv8_tcp_sock {
 	int accept_q_len;
 
 	struct sk_buff_head rtx_queue;
+	struct sk_buff_head ofo_queue;
 	struct timer_list rtx_timer;
 };
 
@@ -332,6 +338,7 @@ static void ipv8_tcp_init_sock(struct sock *sk)
 	INIT_LIST_HEAD(&isk->accept_q);
 	INIT_LIST_HEAD(&isk->accept_node);
 	skb_queue_head_init(&isk->rtx_queue);
+	skb_queue_head_init(&isk->ofo_queue);
 	timer_setup(&isk->rtx_timer, ipv8_tcp_rtx_timer, 0);
 }
 
@@ -388,6 +395,7 @@ static int ipv8_tcp_release(struct socket *sock)
 			sock_orphan(&child->sk);
 			ipv8_timer_delete_sync(&child->rtx_timer);
 			skb_queue_purge(&child->rtx_queue);
+			skb_queue_purge(&child->ofo_queue);
 			skb_queue_purge(&child->sk.sk_receive_queue);
 			sock_put(&child->sk);
 		}
@@ -412,6 +420,7 @@ static int ipv8_tcp_release(struct socket *sock)
 
 	ipv8_timer_delete_sync(&isk->rtx_timer);
 	skb_queue_purge(&isk->rtx_queue);
+	skb_queue_purge(&isk->ofo_queue);
 	skb_queue_purge(&sk->sk_receive_queue);
 	sock_put(sk);
 	return 0;
@@ -713,8 +722,45 @@ static int ipv8_tcp_sendmsg(struct socket *sock, struct msghdr *msg, size_t len)
 	}
 
 	while (sent < len) {
-		size_t chunk = min_t(size_t, len - sent, isk->mss);
+		size_t chunk;
+		u32 in_flight, avail;
 		u8 flags = TCPHDR_ACK;
+
+		in_flight = isk->snd_nxt - isk->snd_una;
+		while (in_flight >= isk->snd_wnd) {
+			DEFINE_WAIT(wait);
+			long timeo;
+
+			if (sk->sk_state != TCP_ESTABLISHED &&
+			    sk->sk_state != TCP_CLOSE_WAIT) {
+				err = -ENOTCONN;
+				goto out_free;
+			}
+			if (sk->sk_shutdown & SEND_SHUTDOWN) {
+				err = -EPIPE;
+				goto out_free;
+			}
+			timeo = sock_sndtimeo(sk, msg->msg_flags & MSG_DONTWAIT);
+			if (!timeo) {
+				err = -EAGAIN;
+				goto out_free;
+			}
+			if (signal_pending(current)) {
+				err = -ERESTARTSYS;
+				goto out_free;
+			}
+			prepare_to_wait(sk_sleep(sk), &wait, TASK_INTERRUPTIBLE);
+			release_sock(sk);
+			schedule_timeout(min_t(long, timeo, HZ / 4));
+			lock_sock(sk);
+			finish_wait(sk_sleep(sk), &wait);
+			in_flight = isk->snd_nxt - isk->snd_una;
+		}
+
+		avail = isk->snd_wnd - in_flight;
+		chunk = min_t(size_t, len - sent, isk->mss);
+		if (chunk > avail)
+			chunk = avail;
 
 		if (copy_from_iter(kbuf, chunk, &msg->msg_iter) != chunk) {
 			err = -EFAULT;
@@ -732,6 +778,7 @@ static int ipv8_tcp_sendmsg(struct socket *sock, struct msghdr *msg, size_t len)
 		sent += chunk;
 	}
 
+out_free:
 	kfree(kbuf);
 out:
 	release_sock(sk);
@@ -884,6 +931,26 @@ static __poll_t ipv8_tcp_poll(struct file *file, struct socket *sock,
 	return mask;
 }
 
+static int ipv8_tcp_ioctl(struct socket *sock, unsigned int cmd,
+			  unsigned long arg)
+{
+	struct sock *sk = sock->sk;
+	struct sk_buff *skb;
+	int answ = 0;
+
+	if (cmd != SIOCINQ)
+		return -ENOIOCTLCMD;
+	if (sk->sk_state == TCP_LISTEN)
+		return -EINVAL;
+
+	spin_lock_bh(&sk->sk_receive_queue.lock);
+	skb_queue_walk(&sk->sk_receive_queue, skb)
+		answ += skb->len;
+	spin_unlock_bh(&sk->sk_receive_queue.lock);
+
+	return put_user(answ, (int __user *)arg);
+}
+
 static int ipv8_tcp_setsockopt(struct socket *sock, int level, int optname,
 			       sockptr_t optval, unsigned int optlen)
 {
@@ -899,6 +966,14 @@ static int ipv8_tcp_setsockopt(struct socket *sock, int level, int optname,
 	if (level == SOL_TCP && optname == TCP_NODELAY) {
 		lock_sock(sk);
 		isk->nodelay = (val != 0);
+		release_sock(sk);
+		return 0;
+	}
+	if (level == SOL_TCP && optname == TCP_MAXSEG) {
+		if (val < 68 || val > (int)IPV8_TCP_DEF_MSS)
+			return -EINVAL;
+		lock_sock(sk);
+		isk->mss = (u16)val;
 		release_sock(sk);
 		return 0;
 	}
@@ -923,8 +998,25 @@ static int ipv8_tcp_getsockopt(struct socket *sock, int level, int optname,
 	if (len < 0)
 		return -EINVAL;
 
+	if (level == SOL_TCP && optname == TCP_INFO) {
+		struct tcp_info info = { };
+
+		info.tcpi_state = sk->sk_state;
+		info.tcpi_snd_mss = isk->mss;
+		info.tcpi_rcv_mss = isk->mss;
+		info.tcpi_retransmits = isk->rtx_count;
+		len = min_t(int, len, (int)sizeof(info));
+		if (put_user(len, optlen))
+			return -EFAULT;
+		if (copy_to_user(optval, &info, len))
+			return -EFAULT;
+		return 0;
+	}
+
 	if (level == SOL_TCP && optname == TCP_NODELAY)
 		val = isk->nodelay ? 1 : 0;
+	else if (level == SOL_TCP && optname == TCP_MAXSEG)
+		val = isk->mss;
 	else if (level == SOL_SOCKET && optname == SO_REUSEADDR)
 		val = (sk->sk_reuse == SK_CAN_REUSE) ? 1 : 0;
 	else
@@ -948,7 +1040,7 @@ static const struct proto_ops ipv8_stream_ops = {
 	.accept		= ipv8_tcp_accept,
 	.getname	= ipv8_tcp_getname,
 	.poll		= ipv8_tcp_poll,
-	.ioctl		= sock_no_ioctl,
+	.ioctl		= ipv8_tcp_ioctl,
 	.listen		= ipv8_tcp_listen,
 	.shutdown	= ipv8_tcp_shutdown,
 	.setsockopt	= ipv8_tcp_setsockopt,
@@ -1000,11 +1092,68 @@ static void ipv8_tcp_ack_rtx(struct ipv8_tcp_sock *isk, u32 ack_seq)
 		kfree_skb(rskb);
 	}
 	isk->rtx_count = 0;
+	isk->dup_acks = 0;
 	if (skb_queue_empty(&isk->rtx_queue))
 		timer_delete(&isk->rtx_timer);
 	else
 		mod_timer(&isk->rtx_timer,
 			  jiffies + msecs_to_jiffies(IPV8_TCP_RTO_MS));
+	isk->sk.sk_write_space(&isk->sk);
+}
+
+static void ipv8_tcp_ofo_queue(struct ipv8_tcp_sock *isk, struct sk_buff *skb,
+			       u32 seq, u32 end_seq, bool fin)
+{
+	struct sk_buff *pos;
+
+	if (skb_queue_len(&isk->ofo_queue) >= IPV8_TCP_OFO_MAX) {
+		kfree_skb(skb);
+		return;
+	}
+	IPV8_RTX_CB(skb)->seq = seq;
+	IPV8_RTX_CB(skb)->end_seq = end_seq;
+	IPV8_RTX_CB(skb)->fin = fin;
+
+	skb_queue_walk(&isk->ofo_queue, pos) {
+		if (IPV8_RTX_CB(pos)->seq == seq) {
+			kfree_skb(skb);
+			return;
+		}
+		if (seq_after(IPV8_RTX_CB(pos)->seq, seq)) {
+			__skb_queue_before(&isk->ofo_queue, pos, skb);
+			return;
+		}
+	}
+	skb_queue_tail(&isk->ofo_queue, skb);
+}
+
+static void ipv8_tcp_ofo_drain(struct sock *sk, bool *saw_fin)
+{
+	struct ipv8_tcp_sock *isk = ipv8_tsk(sk);
+	struct sk_buff *oskb;
+
+	while ((oskb = skb_peek(&isk->ofo_queue)) != NULL) {
+		u32 oseq = IPV8_RTX_CB(oskb)->seq;
+		u32 oend = IPV8_RTX_CB(oskb)->end_seq;
+		bool ofin = IPV8_RTX_CB(oskb)->fin;
+
+		if (seq_after(oseq, isk->rcv_nxt))
+			break;
+		skb_unlink(oskb, &isk->ofo_queue);
+		if (!seq_after(oend, isk->rcv_nxt)) {
+			kfree_skb(oskb);
+			continue;
+		}
+		if (seq_before(oseq, isk->rcv_nxt))
+			skb_pull(oskb, isk->rcv_nxt - oseq);
+		isk->rcv_nxt = oend;
+		if (ofin) {
+			isk->rcv_nxt++;
+			*saw_fin = true;
+		}
+		if (sock_queue_rcv_skb(sk, oskb))
+			kfree_skb(oskb);
+	}
 }
 
 static void ipv8_tcp_handle_listen(struct sock *sk, struct sk_buff *skb,
@@ -1119,48 +1268,86 @@ static int ipv8_tcp_do_rcv(struct sock *sk, struct sk_buff *skb)
 		return 0;
 	}
 
-	if (th->ack && seq_after(ack_seq, isk->snd_una) &&
+	if (th->ack && !seq_before(ack_seq, isk->snd_una) &&
 	    !seq_after(ack_seq, isk->snd_nxt)) {
-		isk->snd_una = ack_seq;
-		ipv8_tcp_ack_rtx(isk, ack_seq);
-		if (sk->sk_state == TCP_SYN_RECV &&
-		    isk->snd_una == isk->snd_nxt) {
-			struct ipv8_tcp_sock *parent = NULL;
+		u16 new_wnd = ntohs(th->window);
 
-			sk->sk_state = TCP_ESTABLISHED;
-			spin_lock_bh(&ipv8_tcp_lock);
-			parent = isk->parent;
-			if (parent && parent->sk.sk_state == TCP_LISTEN) {
-				list_add_tail(&isk->accept_node,
-					      &parent->accept_q);
-				parent->accept_q_len++;
-				sock_hold(&parent->sk);
-			} else {
-				parent = NULL;
+		if (new_wnd != isk->snd_wnd) {
+			isk->snd_wnd = new_wnd;
+			sk->sk_write_space(sk);
+		}
+		if (seq_after(ack_seq, isk->snd_una)) {
+			isk->snd_una = ack_seq;
+			ipv8_tcp_ack_rtx(isk, ack_seq);
+			if (sk->sk_state == TCP_SYN_RECV &&
+			    isk->snd_una == isk->snd_nxt) {
+				struct ipv8_tcp_sock *parent = NULL;
+
+				sk->sk_state = TCP_ESTABLISHED;
+				spin_lock_bh(&ipv8_tcp_lock);
+				parent = isk->parent;
+				if (parent && parent->sk.sk_state == TCP_LISTEN) {
+					list_add_tail(&isk->accept_node,
+						      &parent->accept_q);
+					parent->accept_q_len++;
+					sock_hold(&parent->sk);
+				} else {
+					parent = NULL;
+				}
+				spin_unlock_bh(&ipv8_tcp_lock);
+				if (parent) {
+					parent->sk.sk_data_ready(&parent->sk);
+					sock_put(&parent->sk);
+				}
+			} else if (sk->sk_state == TCP_FIN_WAIT1 &&
+				   isk->snd_una == isk->snd_nxt) {
+				sk->sk_state = TCP_FIN_WAIT2;
+			} else if (sk->sk_state == TCP_LAST_ACK &&
+				   isk->snd_una == isk->snd_nxt) {
+				sk->sk_state = TCP_CLOSE;
+				sk->sk_state_change(sk);
 			}
-			spin_unlock_bh(&ipv8_tcp_lock);
-			if (parent) {
-				parent->sk.sk_data_ready(&parent->sk);
-				sock_put(&parent->sk);
+		} else if (data_len == 0 && !th->fin && !th->syn &&
+			   !skb_queue_empty(&isk->rtx_queue)) {
+			/* Fast retransmit on 3 duplicate ACKs. */
+			isk->dup_acks++;
+			if (isk->dup_acks == 3) {
+				struct sk_buff *head = skb_peek(&isk->rtx_queue);
+				struct sk_buff *copy = head ?
+					skb_copy(head, GFP_ATOMIC) : NULL;
+				u8 mode;
+				int oif;
+				__be32 tun, nh_la;
+
+				if (copy &&
+				    !ipv8_tcp_route_out(sock_net(sk),
+							isk->peer_rn,
+							isk->peer_la,
+							&mode, &oif, &tun,
+							&nh_la))
+					ipv8_sock_xmit_skb(sock_net(sk), copy,
+							   isk->peer_rn, mode,
+							   oif, tun, nh_la);
+				else
+					kfree_skb(copy);
 			}
-		} else if (sk->sk_state == TCP_FIN_WAIT1 &&
-			   isk->snd_una == isk->snd_nxt) {
-			sk->sk_state = TCP_FIN_WAIT2;
-		} else if (sk->sk_state == TCP_LAST_ACK &&
-			   isk->snd_una == isk->snd_nxt) {
-			sk->sk_state = TCP_CLOSE;
-			sk->sk_state_change(sk);
 		}
 	}
 
 	if (data_len > 0) {
 		if (seq == isk->rcv_nxt &&
 		    !(sk->sk_shutdown & RCV_SHUTDOWN)) {
+			bool saw_fin = th->fin;
+
 			skb_pull(skb, hlen + tcp_hlen);
 			skb_dst_drop(skb);
 			isk->rcv_nxt += data_len;
-			if (th->fin) {
+			if (saw_fin)
 				isk->rcv_nxt++;
+			if (sock_queue_rcv_skb(sk, skb))
+				kfree_skb(skb);
+			ipv8_tcp_ofo_drain(sk, &saw_fin);
+			if (saw_fin) {
 				sk->sk_shutdown |= RCV_SHUTDOWN;
 				if (sk->sk_state == TCP_ESTABLISHED)
 					sk->sk_state = TCP_CLOSE_WAIT;
@@ -1168,12 +1355,20 @@ static int ipv8_tcp_do_rcv(struct sock *sk, struct sk_buff *skb)
 					 sk->sk_state == TCP_FIN_WAIT2)
 					sk->sk_state = TCP_CLOSE;
 			}
-			if (sock_queue_rcv_skb(sk, skb))
-				kfree_skb(skb);
 			ipv8_tcp_send_seg(sk, TCPHDR_ACK, isk->snd_nxt,
 					  isk->rcv_nxt, NULL, 0, false);
-			if (th->fin)
+			if (saw_fin)
 				sk->sk_state_change(sk);
+			return 0;
+		}
+		if (seq_after(seq, isk->rcv_nxt) &&
+		    !(sk->sk_shutdown & RCV_SHUTDOWN)) {
+			skb_pull(skb, hlen + tcp_hlen);
+			skb_dst_drop(skb);
+			ipv8_tcp_ofo_queue(isk, skb, seq, seq + data_len,
+					   th->fin);
+			ipv8_tcp_send_seg(sk, TCPHDR_ACK, isk->snd_nxt,
+					  isk->rcv_nxt, NULL, 0, false);
 			return 0;
 		}
 		ipv8_tcp_send_seg(sk, TCPHDR_ACK, isk->snd_nxt, isk->rcv_nxt,
@@ -1298,9 +1493,47 @@ void ipv8_tcp_exit(void)
 		sock_orphan(&isk->sk);
 		ipv8_timer_delete_sync(&isk->rtx_timer);
 		skb_queue_purge(&isk->rtx_queue);
+		skb_queue_purge(&isk->ofo_queue);
 		skb_queue_purge(&isk->sk.sk_receive_queue);
 		sock_put(&isk->sk);
 	}
 
 	proto_unregister(&ipv8_tcp_proto);
+}
+
+void ipv8_tcp_pmtu_update(struct net *net, __be32 drn, __be32 dla, __be16 dport,
+			  __be32 srn, __be32 sla, __be16 sport, u16 mtu)
+{
+	struct ipv8_tcp_sock *isk;
+	struct sock *sk = NULL;
+	u16 new_mss;
+
+	if (mtu < 68)
+		mtu = 68;
+	new_mss = mtu > 40 ? mtu - 40 : 68;
+	if (new_mss > IPV8_TCP_DEF_MSS)
+		new_mss = IPV8_TCP_DEF_MSS;
+
+	spin_lock_bh(&ipv8_tcp_lock);
+	list_for_each_entry(isk, &ipv8_tcp_list, node) {
+		if (sock_net(&isk->sk) == net && isk->connected &&
+		    isk->bind_port == sport && isk->peer_port == dport &&
+		    isk->peer_rn == drn && isk->peer_la == dla &&
+		    (!isk->bind_rn || isk->bind_rn == srn) &&
+		    (!isk->bind_la || isk->bind_la == sla)) {
+			sk = &isk->sk;
+			sock_hold(sk);
+			break;
+		}
+	}
+	spin_unlock_bh(&ipv8_tcp_lock);
+
+	if (!sk)
+		return;
+
+	bh_lock_sock(sk);
+	if (new_mss < ipv8_tsk(sk)->mss)
+		ipv8_tsk(sk)->mss = new_mss;
+	bh_unlock_sock(sk);
+	sock_put(sk);
 }

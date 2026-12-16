@@ -174,6 +174,8 @@ bool ipv8_net_ip_forward(const struct net *net);
 int ipv8_dev_xmit_oif(struct net *net, struct sk_buff *skb, int oif,
 		      __be32 daddr_rn, __be32 daddr_la, bool scrub);
 int ipv8_strip_shim_v4(struct sk_buff *skb);
+int ipv8_dev_set_flags(const struct net *net, int ifindex, u32 flags);
+bool ipv8_dev_is_outside(const struct net *net, int ifindex);
 
 /* kernel/ipv8_netlink.c */
 int ipv8_genl_init(void);
@@ -220,6 +222,13 @@ static inline bool ipv8_rn_allows_wildcard(__be32 rn)
 	return oct == IPV8_RN_PRIVATE_INTERNAL ||
 	       oct == IPV8_RN_SCOPED ||
 	       oct == IPV8_RN_RINE_PEERING;
+}
+
+static inline bool ipv8_rn_is_border_blocked(__be32 rn)
+{
+	u8 oct = (u8)(ntohl(rn) >> 24);
+
+	return oct == IPV8_RN_PRIVATE_INTERNAL || oct == IPV8_RN_SCOPED;
 }
 
 static inline void ipv8_build_hdr(void *buf, __be32 srn, __be32 sla,
@@ -287,5 +296,7 @@ int ipv8_tcp_create(struct net *net, struct socket *sock, int proto, int kern);
 int ipv8_tcp_rcv(struct net *net, struct sk_buff *skb,
 		 const struct ipv8_shim *shim, const struct iphdr *ip4,
 		 unsigned int hlen);
+void ipv8_tcp_pmtu_update(struct net *net, __be32 drn, __be32 dla, __be16 dport,
+			  __be32 srn, __be32 sla, __be16 sport, u16 mtu);
 
 #endif /* _IPV8_INTERNAL_H */

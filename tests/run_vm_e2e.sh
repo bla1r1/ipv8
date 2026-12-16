@@ -394,6 +394,21 @@ sleep 1
 /sbin/ip netns exec clientA2 test_vm_e2e tcp-client 64514 10.0.0.1 64513 10.0.0.2 7004 || fail "6node tcp clientA2"
 wait "$P6_TCP" || fail "6node tcp server"
 
+echo "=== 64 KB multi-segment TCP stream test across 5-node IPv4-core topology ==="
+/sbin/ip netns exec clientB test_vm_e2e tcp-stream-srv 64513 10.0.0.2 7005 &
+P6_STR=$!
+sleep 1
+/sbin/ip netns exec clientA test_vm_e2e tcp-stream-cli 64512 10.0.0.1 64513 10.0.0.2 7005 || fail "64k tcp stream cli"
+wait "$P6_STR" || fail "64k tcp stream srv"
+
+echo "=== Border outside interface test (§10.3: block 127.x egress) ==="
+/sbin/ip netns exec clientA ipv8ctl dev set cA0 outside on || fail "dev outside on"
+/sbin/ip netns exec clientA ipv8ctl route add 127.10.0.1-10.0.0.99/32 gw 10.0.0.254 dev cA0 mode native || fail "border route add"
+if /sbin/ip netns exec clientA test_vm_e2e v8-send 127.10.0.1 10.0.0.1 127.10.0.1 10.0.0.99 7006 2>/dev/null; then
+  fail "outside interface allowed 127.x egress"
+fi
+/sbin/ip netns exec clientA ipv8ctl dev set cA0 outside off || fail "dev outside off"
+
 for ns in clientA clientA2 ipv8R1 coreV4 ipv8R2 clientB; do
   /sbin/ip netns del "$ns" || fail "netns del $ns"
 done

@@ -1,12 +1,18 @@
 # ipv8 — Linux Kernel Module (`ipv8.ko`) for `draft-thain-ipv8-04`
 
-> **Prototype notice**
+> **Reference Implementation Notice**
 >
-> This repository is a **working reference implementation** of the IPv8 kernel
-> dataplane and socket stack per `draft-thain-ipv8-04`. It exists to demonstrate
-> integrating IPv8 into the Linux kernel and to support the development and
-> verification of the IPv8 standard. It is not affiliated with or endorsed by
-> the IETF or the Linux kernel maintainers.
+> Out-of-tree Linux kernel module (`ipv8.ko`) implementing the IPv8 (`draft-thain-ipv8-04`)
+> network stack: 12-byte shim + unmodified IPv4, `ETH_P_IPV8` (`0x88B5`), `8-over-4`
+> (`IPPROTO_IPV8 = 253`), `AF_INET8` (`SOCK_DGRAM`, `SOCK_STREAM`, `SOCK_RAW`), dynamic
+> `ARP8` with confirmed IPv4-only fallback, `ICMPv8`/PMTUD, fragmentation/reassembly,
+> Netfilter hooks, and per-RN FIB isolation. Verified in QEMU/KVM across Linux `6.12.6`
+> (`KASAN` + `lockdep` + `kmemleak`) and `7.3.8`.
+
+## Quick Overview
+- **Zero-NAT overlapping IPv4:** Two clients behind the same IPv8 edge (`64512-10.0.0.1` and `64514-10.0.0.1`) share the identical RFC 1918 Local Address `10.0.0.1` and communicate end-to-end with `64513-10.0.0.2` over an IPv4-only transit core (`8-over-4`) without NAT, preserving full 64-bit IPv8 identities.
+- **Full L4 over `AF_INET8`:** `SOCK_DGRAM` (UDP), `SOCK_RAW`, and `SOCK_STREAM` (TCP with 3-way handshake, sliding window, out-of-order `ofo_queue`, 3-dup-ACK fast retransmit, `FIONREAD`, `TCP_NODELAY`/`TCP_MAXSEG`/`TCP_INFO`/`SO_REUSEADDR`, and PMTU updates from `ICMP_FRAG_NEEDED`).
+- **Coexistence & Security:** Dynamic `ARP8` (`255.255.255.255` gateway resolution) with fallback to bare `ETH_P_IP` only for confirmed IPv4-only neighbors, `222.x`/`201.x` per-RN table isolation, `outside` border egress filtering (`127.x`/`222.x` blocked), and `IPV8_CMD_RN_MISS` Generic Netlink events (`ipv8ctl monitor`).
 
 Out-of-tree Linux kernel module implementing Internet Protocol Version 8 (IPv8) per [`docs/draft-thain-ipv8-04.txt`](docs/draft-thain-ipv8-04.txt).
 
@@ -33,10 +39,10 @@ Out-of-tree Linux kernel module implementing Internet Protocol Version 8 (IPv8) 
   - `ipv8_neigh.c` — Per-netns RCU-protected neighbor cache (`(rn, la, oif) -> lladdr`, permanent, dynamic, and `IPV8_NEIGH_FLAG_V4_ONLY`)
   - `ipv8_arp.c` — Dynamic `ARP8` (`ETH_P_ARP`, `ar_pro = ETH_P_IPV8`, `ar_pln = 8`, broadcast RN `255.255.255.255` gateway resolution) and confirmed IPv4-only fallback (`ETH_P_IP` with shim removal and L4 checksum recalculation per §7.4)
   - `ipv8_addr.c` — Per-netns interface IPv8 address table
-  - `ipv8_dev.c` — Per-netns virtual `net_device` (`ipv80`, `netns_immutable`), per-netns `net.ipv8.ip_forward` sysctl, `NETDEV_UNREGISTER` cleanup notifier, shared L2 TX (`ipv8_dev_xmit_oif`, `ipv8_strip_shim_v4`)
+  - `ipv8_dev.c` — Per-netns virtual `net_device` (`ipv80`, `netns_immutable`), per-netns `net.ipv8.ip_forward` sysctl, `outside` border policy (`IPV8_IF_F_OUTSIDE` blocking `127.x`/`222.x` egress), `NETDEV_UNREGISTER` cleanup notifier, shared L2 TX (`ipv8_dev_xmit_oif`, `ipv8_strip_shim_v4`)
   - `ipv8_tunnel.c` — `8-over-4` encapsulation (`ipv8_iptunnel_xmit`) and decapsulation (outer IPv4 source validated against configured tunnel peers), path MTU / fragmentation handling
   - `ipv8_sock.c` — `AF_INET8` socket registration, `SOCK_DGRAM` / `SOCK_RAW`, L4 pseudo-header checksum with RN, `NF_INET_LOCAL_IN` / `NF_INET_LOCAL_OUT` Netfilter hooks
-  - `ipv8_tcp.c` — `AF_INET8` `SOCK_STREAM` (TCP) state machine (`bind`, `listen`, `accept`, `connect`, `sendmsg`, `recvmsg`, `shutdown`, `poll`, `getname`, `setsockopt`/`getsockopt` for `TCP_NODELAY`/`SO_REUSEADDR`, retransmission timer, `sk_backlog_rcv`)
+  - `ipv8_tcp.c` — `AF_INET8` `SOCK_STREAM` (TCP) state machine (`bind`, `listen`, `accept`, `connect`, `sendmsg`, `recvmsg`, `shutdown`, `poll`, `ioctl(FIONREAD)`, `getname`, `setsockopt`/`getsockopt` for `TCP_NODELAY`/`TCP_MAXSEG`/`TCP_INFO`/`SO_REUSEADDR`, sliding window, `ofo_queue`, 3-dup-ACK fast retransmit, retransmission timer, PMTU shrink, `sk_backlog_rcv`)
   - `ipv8_frag.c` — Bounded, timer-protected inner IPv4 fragment reassembly for local IPv8 delivery
   - `ipv8_icmp.c` — ICMPv8 echo request/reply and rate-limited `ICMP_DEST_UNREACH` (`ICMP_NET_UNREACH`, `ICMP_PORT_UNREACH`, `ICMP_FRAG_NEEDED` with 12 B / 32 B overhead) and `ICMP_TIME_EXCEEDED`
   - `ipv8_netlink.c` — Generic Netlink family (`ipv8`) for routes, neighbors, addresses, stats, and rate-limited `IPV8_CMD_RN_MISS` multicast notifications on the `events` group
@@ -82,7 +88,7 @@ make vm-test
 #   - inner IPv4 fragmentation + reassembly (MTU 500)
 #   - PMTUD DF=1 (ICMP_FRAG_NEEDED with 12B shim deduction)
 #   - confirmed IPv4-only neighbor fallback (§7.4)
-#   - 6-node no-NAT topology (2 overlapping-LA clients <-> ipv8R1 <-> coreV4 <-> ipv8R2 <-> clientB)
+#   - 6-node no-NAT topology (2 overlapping-LA clients <-> ipv8R1 <-> coreV4 <-> ipv8R2 <-> clientB, UDP + 64KB TCP stream + border outside guard)
 make vm-e2e
 
 # Custom / debug kernel (e.g. KASAN + lockdep + kmemleak):

@@ -442,6 +442,19 @@ static int ipv8_nl_addr_list(struct sk_buff *skb, struct netlink_callback *cb)
 	return skb->len;
 }
 
+static int ipv8_nl_dev_set(struct sk_buff *skb, struct genl_info *info)
+{
+	u32 ifindex = 0, flags = 0;
+
+	if (!info->attrs[IPV8_ATTR_IFINDEX])
+		return -EINVAL;
+	ifindex = nla_get_u32(info->attrs[IPV8_ATTR_IFINDEX]);
+	if (info->attrs[IPV8_ATTR_FLAGS])
+		flags = nla_get_u32(info->attrs[IPV8_ATTR_FLAGS]);
+
+	return ipv8_dev_set_flags(genl_info_net(info), (int)ifindex, flags);
+}
+
 static const struct genl_ops ipv8_ops[] = {
 	{
 		.cmd = IPV8_CMD_ROUTE_ADD,
@@ -485,6 +498,10 @@ static const struct genl_ops ipv8_ops[] = {
 	}, {
 		.cmd = IPV8_CMD_ADDR_LIST,
 		.dumpit = ipv8_nl_addr_list,
+	}, {
+		.cmd = IPV8_CMD_DEV_SET,
+		.flags = GENL_ADMIN_PERM,
+		.doit = ipv8_nl_dev_set,
 	},
 };
 
