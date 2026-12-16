@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-/* Unit tests for IPv8 core helpers (draft-thain-ipv8-03). */
+/* Unit tests for IPv8 core helpers (draft-thain-ipv8-04). */
 #include "ipv8_core.h"
 
 #include <stdio.h>
@@ -28,31 +28,22 @@ static int checks;
 	} while (0)
 
 static uint32_t be32(uint32_t x) { return __builtin_bswap32(x); }
-static uint16_t be16(uint16_t x) { return __builtin_bswap16(x); }
 
 static void test_layout(void)
 {
-	CHECK(sizeof(struct ipv8hdr) == 28);
-	CHECK(IPV8_MIN_HDR_LEN == 28);
-	CHECK(IPV8_MIN_IHL == 7);
+	CHECK(sizeof(struct ipv8_shim) == 12);
+	CHECK(IPV8_SHIM_LEN == 12);
+	CHECK(IPV8_MIN_IP4_LEN == 20);
+	CHECK(IPV8_MIN_HDR_LEN == 32);
 	CHECK(IPV8_VERSION == 8);
-	CHECK(ETH_P_IPV8 == 0x8080);
+	CHECK(ETH_P_IPV8 == 0x88B5);
 	CHECK(AF_INET8 == 19);
 	CHECK(sizeof(struct sockaddr_in8) == 16);
 	CHECK(IPV8_FWD_NATIVE == 0);
 	CHECK(IPV8_FWD_VRF == 1);
-	CHECK(offsetof(struct ipv8hdr, version_ihl) == 0);
-	CHECK(offsetof(struct ipv8hdr, tos) == 1);
-	CHECK(offsetof(struct ipv8hdr, tot_len) == 2);
-	CHECK(offsetof(struct ipv8hdr, id) == 4);
-	CHECK(offsetof(struct ipv8hdr, frag_off) == 6);
-	CHECK(offsetof(struct ipv8hdr, ttl) == 8);
-	CHECK(offsetof(struct ipv8hdr, protocol) == 9);
-	CHECK(offsetof(struct ipv8hdr, check) == 10);
-	CHECK(offsetof(struct ipv8hdr, saddr_rn) == 12);
-	CHECK(offsetof(struct ipv8hdr, saddr_la) == 16);
-	CHECK(offsetof(struct ipv8hdr, daddr_rn) == 20);
-	CHECK(offsetof(struct ipv8hdr, daddr_la) == 24);
+	CHECK(offsetof(struct ipv8_shim, ver_cf) == 0);
+	CHECK(offsetof(struct ipv8_shim, saddr_rn) == 4);
+	CHECK(offsetof(struct ipv8_shim, daddr_rn) == 8);
 	CHECK(sizeof(struct ipv8_addr) == 8);
 	CHECK(strcmp(IPV8_GENL_NAME, "ipv8") == 0);
 	CHECK(IPV8_GENL_VERSION == 1);
@@ -139,100 +130,103 @@ static void test_parse(void)
 static void test_reserved(void)
 {
 	CHECK(ipv8_rn_is_reserved(0x7f000001u));
-	CHECK(ipv8_rn_is_reserved(0x64400001u));
+	CHECK(ipv8_rn_is_reserved(0xc8400001u));
+	CHECK(ipv8_rn_is_reserved(0xc9000001u));
 	CHECK(ipv8_rn_is_reserved(0xde000001u));
+	CHECK(ipv8_rn_is_reserved(0xdf000001u));
+	CHECK(ipv8_rn_is_reserved(0xe0000001u));
+	CHECK(ipv8_rn_is_reserved(0xffffffffu));
 	CHECK(!ipv8_rn_is_reserved(0));
 	CHECK(!ipv8_rn_is_reserved(0x0a000001u));
 	CHECK(!ipv8_rn_is_reserved(0x7e000001u));
-	CHECK_STR(ipv8_rn_reserved_name(0x7f000001u), "private-internal");
-	CHECK_STR(ipv8_rn_reserved_name(0x64400001u), "rine-peering");
-	CHECK_STR(ipv8_rn_reserved_name(0xde000001u), "interior-link");
+	CHECK_STR(ipv8_rn_reserved_name(0x7f000001u), "private");
+	CHECK_STR(ipv8_rn_reserved_name(0xc8400001u), "rine-peering");
+	CHECK_STR(ipv8_rn_reserved_name(0xc9000001u), "route-connect");
+	CHECK_STR(ipv8_rn_reserved_name(0xde000001u), "scoped");
+	CHECK_STR(ipv8_rn_reserved_name(0xdf000001u), "experimental");
+	CHECK_STR(ipv8_rn_reserved_name(0xe0000001u), "system-mask");
+	CHECK_STR(ipv8_rn_reserved_name(0xffffffffu), "system");
 	CHECK(ipv8_rn_reserved_name(0x0a000001u) == NULL);
 	CHECK(ipv8_rn_is_decimal(be32(0)) == 1);
 	CHECK(ipv8_rn_is_decimal(be32(0x00ffffff)) == 1);
 	CHECK(ipv8_rn_is_decimal(be32(0x01000000)) == 0);
 	CHECK(ipv8_rn_reserved(be32(0x7f000001)) == 1);
 }
-static struct ipv8hdr mkhdr(void)
-{
-	struct ipv8hdr h;
+struct test_pkt {
+	struct ipv8_shim shim;
+	uint8_t ip4[20];
+};
 
-	memset(&h, 0, sizeof(h));
-	h.version_ihl = (IPV8_VERSION << 4) | IPV8_MIN_IHL;
-	h.tos = 0;
-	h.tot_len = be16(28);
-	h.id = be16(0x1234);
-	h.frag_off = 0;
-	h.ttl = 64;
-	h.protocol = 17;
-	h.check = 0;
-	h.saddr_rn = 0;
-	h.saddr_la = be32(0x0a000001);
-	h.daddr_rn = be32(0x7f000001);
-	h.daddr_la = be32(0xc0000201);
-	return h;
+static struct test_pkt mkpkt(void)
+{
+	struct test_pkt p;
+	uint16_t sum;
+
+	memset(&p, 0, sizeof(p));
+	p.shim.ver_cf = ipv8_shim_mk_ver_cf(IPV8_VERSION, 0);
+	p.shim.saddr_rn = 0;
+	p.shim.daddr_rn = be32(0x7f000001);
+
+	p.ip4[0] = 0x45; /* version=4, ihl=5 */
+	p.ip4[2] = 0;
+	p.ip4[3] = 20;   /* tot_len=20 */
+	p.ip4[4] = 0x12;
+	p.ip4[5] = 0x34;
+	p.ip4[8] = 64;   /* ttl=64 */
+	p.ip4[9] = 17;   /* protocol=UDP */
+	/* saddr=10.0.0.1, daddr=192.0.2.1 */
+	p.ip4[12] = 10; p.ip4[15] = 1;
+	p.ip4[16] = 192; p.ip4[18] = 2; p.ip4[19] = 1;
+	sum = ipv8_ip4_checksum(p.ip4, 20);
+	p.ip4[10] = (uint8_t)(sum >> 8);
+	p.ip4[11] = (uint8_t)(sum & 0xff);
+	return p;
 }
 
 static void test_checksum(void)
 {
-	struct ipv8hdr h = mkhdr();
+	struct test_pkt p = mkpkt();
 	uint16_t sum;
 
-	CHECK(ipv8_hdr_checksum(NULL) == 0);
-	CHECK(ipv8_hdr_validate(NULL) == false);
+	CHECK(ipv8_ip4_checksum(NULL, 20) == 0);
+	CHECK(ipv8_pkt_validate(NULL, 32) == false);
 	CHECK(ipv8_is_ipv4_compatible(NULL) == false);
 
-	h.check = 0;
-	sum = ipv8_hdr_checksum(&h);
+	sum = (uint16_t)((p.ip4[10] << 8) | p.ip4[11]);
 	CHECK(sum != 0);
-	h.check = be16(sum);
-	CHECK(ipv8_hdr_checksum(&h) == sum);
-	CHECK(ipv8_hdr_validate(&h) == true);
+	CHECK(ipv8_ip4_checksum(p.ip4, 20) == sum);
+	CHECK(ipv8_pkt_validate(&p, sizeof(p)) == true);
 
-	h.check = be16((uint16_t)(sum ^ 0x0001));
-	CHECK(ipv8_hdr_validate(&h) == false);
+	p.ip4[11] ^= 0x01;
+	CHECK(ipv8_pkt_validate(&p, sizeof(p)) == false);
 
-	h = mkhdr();
-	h.check = be16(ipv8_hdr_checksum(&h));
-	h.version_ihl = (IPV8_VERSION << 4) | 8;
-	h.tot_len = be16(32);
-	h.check = be16(ipv8_hdr_checksum(&h));
-	CHECK(ipv8_hdr_validate(&h) == true);
+	p = mkpkt();
+	p.shim.ver_cf = ipv8_shim_mk_ver_cf(7, 0);
+	CHECK(ipv8_pkt_validate(&p, sizeof(p)) == false);
 
-	h = mkhdr();
-	h.check = be16(ipv8_hdr_checksum(&h));
-	h.version_ihl = (7 << 4) | IPV8_MIN_IHL;
-	CHECK(ipv8_hdr_validate(&h) == false);
+	p = mkpkt();
+	p.ip4[0] = 0x44; /* ihl=4 (<5) */
+	CHECK(ipv8_pkt_validate(&p, sizeof(p)) == false);
 
-	h = mkhdr();
-	h.check = be16(ipv8_hdr_checksum(&h));
-	h.version_ihl = (IPV8_VERSION << 4) | 6;
-	CHECK(ipv8_hdr_validate(&h) == false);
+	p = mkpkt();
+	p.ip4[3] = 19; /* tot_len=19 (<20) */
+	CHECK(ipv8_pkt_validate(&p, sizeof(p)) == false);
 
-	h = mkhdr();
-	h.check = be16(ipv8_hdr_checksum(&h));
-	h.tot_len = be16(27);
-	CHECK(ipv8_hdr_validate(&h) == false);
-
-	h = mkhdr();
-	h.check = be16(ipv8_hdr_checksum(&h));
-	h.tot_len = be16(0xffff);
-	h.check = be16(ipv8_hdr_checksum(&h));
-	CHECK(ipv8_hdr_validate(&h) == true);
+	p = mkpkt();
+	CHECK(ipv8_pkt_validate(&p, sizeof(p) - 1) == false);
 }
 
 static void test_v4compat(void)
 {
-	struct ipv8hdr h = mkhdr();
+	struct test_pkt p = mkpkt();
 
-	CHECK(ipv8_is_ipv4_compatible(&h) == false);
-	h.daddr_rn = 0;
-	CHECK(ipv8_is_ipv4_compatible(&h) == true);
-	h.saddr_rn = be32(0x00000001);
-	CHECK(ipv8_is_ipv4_compatible(&h) == false);
-	h.saddr_rn = 0;
-	h.daddr_rn = be32(0x7f000001);
-	CHECK(ipv8_is_ipv4_compatible(&h) == false);
+	CHECK(ipv8_is_ipv4_compatible(&p.shim) == false);
+	p.shim.daddr_rn = 0;
+	CHECK(ipv8_is_ipv4_compatible(&p.shim) == true);
+	p.shim.saddr_rn = be32(0x00000001);
+	CHECK(ipv8_is_ipv4_compatible(&p.shim) == true);
+	p.shim.daddr_rn = be32(0x7f000001);
+	CHECK(ipv8_is_ipv4_compatible(&p.shim) == false);
 }
 
 int main(void)

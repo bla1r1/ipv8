@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <linux/if_packet.h>
 #include <net/if.h>
+#include <netinet/ip.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,26 +33,31 @@ static size_t build_ipv8(uint8_t *out, uint32_t srn, uint32_t sla,
 			 uint32_t drn, uint32_t dla, uint8_t proto, uint8_t ttl,
 			 const void *payload, size_t plen)
 {
-	struct ipv8hdr hdr;
+	struct ipv8_shim shim;
+	struct iphdr ip4;
 	uint16_t chk;
 
-	memset(&hdr, 0, sizeof(hdr));
-	hdr.version_ihl = (IPV8_VERSION << 4) | IPV8_MIN_IHL;
-	hdr.tot_len = htons((uint16_t)(IPV8_MIN_HDR_LEN + plen));
-	hdr.id = htons(0x1234);
-	hdr.ttl = ttl;
-	hdr.protocol = proto;
-	hdr.saddr_rn = htonl(srn);
-	hdr.saddr_la = htonl(sla);
-	hdr.daddr_rn = htonl(drn);
-	hdr.daddr_la = htonl(dla);
-	chk = ipv8_hdr_checksum(&hdr);
-	hdr.check = htons(chk);
+	shim.ver_cf = ipv8_shim_mk_ver_cf(IPV8_VERSION, 0);
+	shim.saddr_rn = htonl(srn);
+	shim.daddr_rn = htonl(drn);
 
-	memcpy(out, &hdr, sizeof(hdr));
+	memset(&ip4, 0, sizeof(ip4));
+	ip4.version = 4;
+	ip4.ihl = 5;
+	ip4.tot_len = htons((uint16_t)(sizeof(ip4) + plen));
+	ip4.id = htons(0x1234);
+	ip4.ttl = ttl;
+	ip4.protocol = proto;
+	ip4.saddr = htonl(sla);
+	ip4.daddr = htonl(dla);
+	chk = ipv8_ip4_checksum(&ip4, sizeof(ip4));
+	ip4.check = htons(chk);
+
+	memcpy(out, &shim, sizeof(shim));
+	memcpy(out + sizeof(shim), &ip4, sizeof(ip4));
 	if (plen)
-		memcpy(out + sizeof(hdr), payload, plen);
-	return sizeof(hdr) + plen;
+		memcpy(out + sizeof(shim) + sizeof(ip4), payload, plen);
+	return sizeof(shim) + sizeof(ip4) + plen;
 }
 
 /* Build an ICMPv8 echo request (type 8) with a valid ICMP checksum. */
@@ -161,7 +167,7 @@ int main(void)
 	close(fd);
 	printf("Test A sent (%zu bytes IPv8-in-IPv4 RN=0)\n", len);
 
-	/* Test B: Native ETH_P_IPV8 (0x8080) -> FIB match -> 8-in-4 encap -> decap */
+	/* Test B: Native ETH_P_IPV8 (0x88B5) -> FIB match -> 8-in-4 encap -> decap */
 	len = build_ipv8(pkt, 64512u, 0x0a000002u, 64512u, 0x0a000001u,
 			 17, 2, "hello-ipv8", 10);
 	if (send_eth_ipv8(pkt, len) < 0)
@@ -344,7 +350,7 @@ int main(void)
 		rn_got = recvfrom(rfd, rbuf, sizeof(rbuf), 0,
 				  (struct sockaddr *)&rpeer, &rplen);
 		if (rn_got != (ssize_t)(IPV8_MIN_HDR_LEN + ilen) ||
-		    ((const struct ipv8hdr *)rbuf)->protocol != IPPROTO_ICMP ||
+		    ((const struct iphdr *)(rbuf + IPV8_SHIM_LEN))->protocol != IPPROTO_ICMP ||
 		    rpeer.sin8_family != AF_INET8) {
 			fprintf(stderr, "Test E mismatch: got=%zd exp=%zu\n",
 				rn_got, IPV8_MIN_HDR_LEN + ilen);
@@ -354,6 +360,102 @@ int main(void)
 		close(rfd);
 		printf("Test E passed (AF_INET8 SOCK_RAW IPPROTO_ICMP, %zd bytes)\n",
 		       rn_got);
+	}
+
+	/* Test F: connect() peer filtering on AF_INET8 SOCK_DGRAM */
+	{
+		struct sockaddr_in8 srv, c_ok, c_bad;
+		struct pollfd pfd;
+		char rbuf[64];
+		ssize_t n;
+		int s_rx, s_ok, s_bad;
+
+		s_rx = socket(AF_INET8, SOCK_DGRAM, 0);
+		s_ok = socket(AF_INET8, SOCK_DGRAM, 0);
+		s_bad = socket(AF_INET8, SOCK_DGRAM, 0);
+		if (s_rx < 0 || s_ok < 0 || s_bad < 0) {
+			perror("socket(Test F)");
+			return 1;
+		}
+		memset(&srv, 0, sizeof(srv));
+		srv.sin8_family = AF_INET8;
+		srv.sin8_port = htons(9001);
+		srv.sin8_rn = htonl(64512u);
+		srv.sin8_la = htonl(0x0a000001u);
+
+		memset(&c_ok, 0, sizeof(c_ok));
+		c_ok.sin8_family = AF_INET8;
+		c_ok.sin8_port = htons(9002);
+		c_ok.sin8_rn = htonl(64512u);
+		c_ok.sin8_la = htonl(0x0a000002u);
+
+		memset(&c_bad, 0, sizeof(c_bad));
+		c_bad.sin8_family = AF_INET8;
+		c_bad.sin8_port = htons(9003);
+		c_bad.sin8_rn = htonl(64512u);
+		c_bad.sin8_la = htonl(0x0a000002u);
+
+		if (bind(s_rx, (struct sockaddr *)&srv, sizeof(srv)) < 0 ||
+		    bind(s_ok, (struct sockaddr *)&c_ok, sizeof(c_ok)) < 0 ||
+		    bind(s_bad, (struct sockaddr *)&c_bad, sizeof(c_bad)) < 0 ||
+		    connect(s_rx, (struct sockaddr *)&c_ok, sizeof(c_ok)) < 0) {
+			perror("bind/connect(Test F)");
+			return 1;
+		}
+
+		if (sendto(s_bad, "bad", 3, 0, (struct sockaddr *)&srv,
+			   sizeof(srv)) != 3) {
+			perror("sendto(Test F bad)");
+			return 1;
+		}
+		pfd.fd = s_rx;
+		pfd.events = POLLIN;
+		if (poll(&pfd, 1, 100) != 0) {
+			fprintf(stderr, "Test F failed: unconnected peer not filtered\n");
+			return 1;
+		}
+
+		if (sendto(s_ok, "ok-conn", 7, 0, (struct sockaddr *)&srv,
+			   sizeof(srv)) != 7) {
+			perror("sendto(Test F ok)");
+			return 1;
+		}
+		if (poll(&pfd, 1, 1000) <= 0 ||
+		    (n = recv(s_rx, rbuf, sizeof(rbuf), 0)) != 7 ||
+		    memcmp(rbuf, "ok-conn", 7) != 0) {
+			fprintf(stderr, "Test F failed: connected peer did not deliver\n");
+			return 1;
+		}
+
+		/* Test G: 8-over-4 tunnel payload > 65475 returns EMSGSIZE */
+		{
+			static char big[65480];
+
+			if (sendto(s_ok, big, sizeof(big), 0,
+				   (struct sockaddr *)&srv, sizeof(srv)) != -1 ||
+			    errno != EMSGSIZE) {
+				fprintf(stderr,
+					"Test G failed: expected EMSGSIZE, got errno=%d\n",
+					errno);
+				return 1;
+			}
+		}
+
+		/* Test H: Section 7.7 rule 0 drops 224.x/255.x Route Numbers */
+		len = build_ipv8(pkt, 0xe0000001u, 0x0a000002u,
+				 64512u, 0x0a000001u, IPPROTO_UDP, 64,
+				 "drop224!", 8);
+		if (send_eth_ipv8(pkt, len) < 0)
+			return 1;
+		if (poll(&pfd, 1, 100) != 0) {
+			fprintf(stderr, "Test H failed: 224.x RN was not dropped\n");
+			return 1;
+		}
+
+		close(s_bad);
+		close(s_ok);
+		close(s_rx);
+		printf("Test F/G/H passed (connect filter, tunnel EMSGSIZE, 224.x drop)\n");
 	}
 
 	return 0;

@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
 /*
- * IPv8 - 64-bit addressing for Linux (draft-thain-ipv8-03)
+ * IPv8 - 64-bit addressing for Linux (draft-thain-ipv8-04)
  *
  * An IPv8 address is a 64-bit value split into a 32-bit Route Number (RN)
  * which is always matched exactly, and a 32-bit Local Address (LA) which is
@@ -33,15 +33,16 @@
 #endif
 
 /* Protocol constants */
-#define ETH_P_IPV8		0x8080
+#define ETH_P_IPV8		0x88B5
 /*
- * Experimental protocol number for IPv8-in-IPv4 tunneling. 253 is used here
- * pending an official IANA assignment (draft-thain-ipv8-03 section 11.8).
+ * Experimental protocol number for 8-over-4 transport. 253 is used here
+ * pending an official IANA assignment (draft-thain-ipv8-04 section 7.3 / 11.11).
  */
 #define IPPROTO_IPV8		253
 #define IPV8_VERSION		8
-#define IPV8_MIN_IHL		7
-#define IPV8_MIN_HDR_LEN	28
+#define IPV8_SHIM_LEN		12
+#define IPV8_MIN_IP4_LEN	20
+#define IPV8_MIN_HDR_LEN	(IPV8_SHIM_LEN + IPV8_MIN_IP4_LEN)
 /*
  * Socket family number for AF_INET8.
  *
@@ -126,39 +127,21 @@ struct sockaddr_in8 {
 };
 
 /*
- * IPv8 packet header. 28 bytes with no options; ihl is expressed in
- * 32-bit words and must be at least IPV8_MIN_IHL (7).
+ * IPv8 12-byte shim header (draft-thain-ipv8-04 section 7.1), immediately
+ * followed by a standard unmodified IPv4 packet.
  */
-struct ipv8hdr {
-	__u8		version_ihl;	/* version (4 bits) | ihl (4 bits) */
-	__u8		tos;
-	__be16		tot_len;
-	__be16		id;
-	__be16		frag_off;
-	__u8		ttl;
-	__u8		protocol;
-	__be16		check;
-	__be32		saddr_rn;
-	__be32		saddr_la;
-	__be32		daddr_rn;
-	__be32		daddr_la;
+struct ipv8_shim {
+	__be32		ver_cf;		/* [31:28]=version(8), [27:24]=rsvd(0), [23:0]=cf */
+	__be32		saddr_rn;	/* 32-bit source route number */
+	__be32		daddr_rn;	/* 32-bit destination route number */
 };
 
 #ifndef __KERNEL__
-_Static_assert(sizeof(struct ipv8hdr) == IPV8_MIN_HDR_LEN,
-	       "struct ipv8hdr must be 28 bytes");
-_Static_assert(offsetof(struct ipv8hdr, version_ihl) == 0, "version_ihl offset");
-_Static_assert(offsetof(struct ipv8hdr, tos) == 1, "tos offset");
-_Static_assert(offsetof(struct ipv8hdr, tot_len) == 2, "tot_len offset");
-_Static_assert(offsetof(struct ipv8hdr, id) == 4, "id offset");
-_Static_assert(offsetof(struct ipv8hdr, frag_off) == 6, "frag_off offset");
-_Static_assert(offsetof(struct ipv8hdr, ttl) == 8, "ttl offset");
-_Static_assert(offsetof(struct ipv8hdr, protocol) == 9, "protocol offset");
-_Static_assert(offsetof(struct ipv8hdr, check) == 10, "check offset");
-_Static_assert(offsetof(struct ipv8hdr, saddr_rn) == 12, "saddr_rn offset");
-_Static_assert(offsetof(struct ipv8hdr, saddr_la) == 16, "saddr_la offset");
-_Static_assert(offsetof(struct ipv8hdr, daddr_rn) == 20, "daddr_rn offset");
-_Static_assert(offsetof(struct ipv8hdr, daddr_la) == 24, "daddr_la offset");
+_Static_assert(sizeof(struct ipv8_shim) == IPV8_SHIM_LEN,
+	       "struct ipv8_shim must be 12 bytes");
+_Static_assert(offsetof(struct ipv8_shim, ver_cf) == 0, "ver_cf offset");
+_Static_assert(offsetof(struct ipv8_shim, saddr_rn) == 4, "saddr_rn offset");
+_Static_assert(offsetof(struct ipv8_shim, daddr_rn) == 8, "daddr_rn offset");
 #else
 /*
  * In-kernel layout checks live in kernel/ipv8_main.c (BUILD_BUG_ON) so this
@@ -166,15 +149,21 @@ _Static_assert(offsetof(struct ipv8hdr, daddr_la) == 24, "daddr_la offset");
  */
 #endif
 
-/* Field accessors */
-#define ipv8_ver(h)		((h)->version_ihl >> 4)
-#define ipv8_hdrlen(h)		((h)->version_ihl & 0x0f)
-#define ipv8_hdr_len(h)		(ipv8_hdrlen(h) * 4)
+/* Shim field accessors */
+#define ipv8_shim_ver(s)	((__u8)(ipv8_be32_to_cpu((s)->ver_cf) >> 28))
+#define ipv8_shim_rsvd(s)	((__u8)((ipv8_be32_to_cpu((s)->ver_cf) >> 24) & 0x0f))
+#define ipv8_shim_cf(s)		((__u32)(ipv8_be32_to_cpu((s)->ver_cf) & 0x00ffffffu))
+#define ipv8_shim_mk_ver_cf(ver, cf) \
+	ipv8_cpu_to_be32((((__u32)(ver) & 0x0fu) << 28) | ((__u32)(cf) & 0x00ffffffu))
 
-/* Reserved RN leading octets (draft-thain-ipv8-03 section 5.4 / 11) */
-#define IPV8_RN_PRIVATE_INTERNAL	127u	/* 127.r.r.r */
-#define IPV8_RN_RINE_PEERING		100u	/* 100.r.r.r */
-#define IPV8_RN_INTERIOR_LINK		222u	/* 222.r.r.r */
+/* Reserved RN leading octets (draft-thain-ipv8-04 section 4.2 / 11) */
+#define IPV8_RN_PRIVATE_INTERNAL	127u	/* 127.r.r.r: Private route space */
+#define IPV8_RN_RINE_PEERING		200u	/* 200.r.r.r: RINE peering */
+#define IPV8_RN_ROUTE_CONNECT		201u	/* 201.r.r.r: Route Connect space */
+#define IPV8_RN_SCOPED			222u	/* 222.r.r.r: Scoped route space */
+#define IPV8_RN_EXPERIMENTAL		223u	/* 223.r.r.r: Experimental */
+#define IPV8_RN_SYSTEM_MASK		224u	/* 224.r.r.r: Internal masking (drop) */
+#define IPV8_RN_SYSTEM			255u	/* 255.r.r.r: System / broadcast RN */
 
 /* True when the RN leading octet is one of the reserved values. */
 static inline int ipv8_rn_reserved(__be32 rn)
@@ -183,7 +172,11 @@ static inline int ipv8_rn_reserved(__be32 rn)
 
 	return oct == IPV8_RN_PRIVATE_INTERNAL ||
 	       oct == IPV8_RN_RINE_PEERING ||
-	       oct == IPV8_RN_INTERIOR_LINK;
+	       oct == IPV8_RN_ROUTE_CONNECT ||
+	       oct == IPV8_RN_SCOPED ||
+	       oct == IPV8_RN_EXPERIMENTAL ||
+	       oct == IPV8_RN_SYSTEM_MASK ||
+	       oct == IPV8_RN_SYSTEM;
 }
 
 /* True when the RN leading octet is zero (decimal rendering form). */

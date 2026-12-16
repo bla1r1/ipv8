@@ -53,11 +53,11 @@ static void ipv8_icmp_xmit(struct net *net, struct sk_buff *nskb,
 static DEFINE_RATELIMIT_STATE(ipv8_icmp_rl, HZ, 20);
 
 void ipv8_icmp_send_error(struct net *net, struct sk_buff *orig_skb,
-			  const struct ipv8hdr *orig_iph, unsigned int orig_hlen,
-			  u8 type, u8 code)
+			  const struct ipv8_shim *orig_shim,
+			  const struct iphdr *orig_ip4,
+			  unsigned int orig_hlen, u8 type, u8 code)
 {
 	struct sk_buff *nskb;
-	struct ipv8hdr *iph;
 	struct icmphdr *ic;
 	unsigned int quote;
 	char *p;
@@ -71,13 +71,14 @@ void ipv8_icmp_send_error(struct net *net, struct sk_buff *orig_skb,
 		return;
 
 	/* Never answer an ICMP error with another ICMP error. */
-	if (orig_iph->protocol == IPPROTO_ICMP) {
+	if (orig_ip4->protocol == IPPROTO_ICMP) {
 		const struct icmphdr *oic;
 
 		if (!pskb_may_pull(orig_skb, orig_hlen + sizeof(*oic)))
 			return;
 		/* pskb_may_pull() may have reallocated skb->head. */
-		orig_iph = (const struct ipv8hdr *)orig_skb->data;
+		orig_shim = ipv8_shim_hdr(orig_skb);
+		orig_ip4 = ipv8_inner_ip4(orig_skb);
 		oic = (const struct icmphdr *)(orig_skb->data + orig_hlen);
 		switch (oic->type) {
 		case ICMP_DEST_UNREACH:
@@ -91,7 +92,7 @@ void ipv8_icmp_send_error(struct net *net, struct sk_buff *orig_skb,
 		}
 	}
 
-	if (!orig_iph->saddr_rn && !orig_iph->saddr_la)
+	if (!orig_shim->saddr_rn && !orig_ip4->saddr)
 		return;
 
 	quote = min_t(unsigned int, orig_skb->len, orig_hlen + 8);
@@ -104,27 +105,19 @@ void ipv8_icmp_send_error(struct net *net, struct sk_buff *orig_skb,
 
 	skb_reserve(nskb, LL_MAX_HEADER + sizeof(struct iphdr));
 
-	iph = skb_put(nskb, sizeof(*iph));
-	memset(iph, 0, sizeof(*iph));
-	iph->version_ihl = (IPV8_VERSION << 4) | IPV8_MIN_IHL;
-	iph->tot_len = htons((u16)(sizeof(*iph) + sizeof(*ic) + quote));
-	iph->id = orig_iph->id;
-	iph->ttl = 64;
-	iph->protocol = IPPROTO_ICMP;
 	rcu_read_lock();
-	if (type != ICMP_ECHOREPLY &&
-	    ipv8_addr_pick_src(net, &srn, &sla,
-			       orig_skb->dev ? orig_skb->dev->ifindex : -1)) {
-		iph->saddr_rn = srn;
-		iph->saddr_la = sla;
-	} else {
-		iph->saddr_rn = orig_iph->daddr_rn;
-		iph->saddr_la = orig_iph->daddr_la;
+	if (type == ICMP_ECHOREPLY ||
+	    !ipv8_addr_pick_src(net, &srn, &sla,
+				orig_skb->dev ? orig_skb->dev->ifindex : -1)) {
+		srn = orig_shim->daddr_rn;
+		sla = orig_ip4->daddr;
 	}
 	rcu_read_unlock();
-	iph->daddr_rn = orig_iph->saddr_rn;
-	iph->daddr_la = orig_iph->saddr_la;
-	iph->check = ipv8_hdr_calc_csum(iph, sizeof(*iph));
+
+	ipv8_build_hdr(skb_put(nskb, IPV8_MIN_HDR_LEN),
+		       srn, sla, orig_shim->saddr_rn, orig_ip4->saddr,
+		       64, IPPROTO_ICMP, orig_ip4->id,
+		       (u16)(IPV8_MIN_IP4_LEN + sizeof(*ic) + quote));
 
 	ic = skb_put(nskb, sizeof(*ic));
 	memset(ic, 0, sizeof(*ic));
@@ -142,7 +135,7 @@ void ipv8_icmp_send_error(struct net *net, struct sk_buff *orig_skb,
 	atomic64_inc(&ipv8_net_stats(net)->tx_packets);
 	atomic64_add(nskb->len, &ipv8_net_stats(net)->tx_bytes);
 
-	ipv8_icmp_xmit(net, nskb, iph->daddr_rn, iph->daddr_la);
+	ipv8_icmp_xmit(net, nskb, orig_shim->saddr_rn, orig_ip4->saddr);
 }
 
 /*
@@ -150,25 +143,28 @@ void ipv8_icmp_send_error(struct net *net, struct sk_buff *orig_skb,
  * otherwise (the caller keeps ownership of @skb in that case).
  */
 int ipv8_icmp_rcv(struct net *net, struct sk_buff *skb,
-		  const struct ipv8hdr *iph, unsigned int hlen)
+		  const struct ipv8_shim *shim, const struct iphdr *ip4,
+		  unsigned int hlen)
 {
 	struct sk_buff *nskb;
-	struct ipv8hdr *oiph;
 	struct icmphdr *ic, *oic;
 	unsigned int payload_len;
+	__be32 saddr_rn, daddr_rn, saddr_la, daddr_la;
+	__be16 id;
 	char *p;
 
-	if (iph->protocol != IPPROTO_ICMP)
+	if (ip4->protocol != IPPROTO_ICMP)
 		return -ENOENT;
 	if (!pskb_may_pull(skb, hlen + sizeof(*ic)))
 		return -ENOENT;
 
-	iph = (const struct ipv8hdr *)skb->data;
+	shim = ipv8_shim_hdr(skb);
+	ip4 = ipv8_inner_ip4(skb);
 	oic = (struct icmphdr *)(skb->data + hlen);
 	if (oic->type != ICMP_ECHO)
 		return -ENOENT;
 	rcu_read_lock();
-	if (!ipv8_addr_is_local(net, iph->daddr_rn, iph->daddr_la, -1)) {
+	if (!ipv8_addr_is_local(net, shim->daddr_rn, ip4->daddr, -1)) {
 		rcu_read_unlock();
 		return -ENOENT;
 	}
@@ -176,12 +172,18 @@ int ipv8_icmp_rcv(struct net *net, struct sk_buff *skb,
 
 	if (skb_linearize(skb))
 		return -ENOENT;
-	iph = (const struct ipv8hdr *)skb->data;
+	shim = ipv8_shim_hdr(skb);
+	ip4 = ipv8_inner_ip4(skb);
 	oic = (struct icmphdr *)(skb->data + hlen);
 	if (ip_compute_csum(oic, skb->len - hlen))
 		return -ENOENT;
 
 	payload_len = skb->len - hlen - sizeof(*ic);
+	saddr_rn = shim->daddr_rn;
+	saddr_la = ip4->daddr;
+	daddr_rn = shim->saddr_rn;
+	daddr_la = ip4->saddr;
+	id = ip4->id;
 
 	nskb = alloc_skb(LL_MAX_HEADER + sizeof(struct iphdr) +
 			 IPV8_MIN_HDR_LEN + sizeof(*ic) + payload_len,
@@ -191,18 +193,10 @@ int ipv8_icmp_rcv(struct net *net, struct sk_buff *skb,
 
 	skb_reserve(nskb, LL_MAX_HEADER + sizeof(struct iphdr));
 
-	oiph = skb_put(nskb, sizeof(*oiph));
-	memset(oiph, 0, sizeof(*oiph));
-	oiph->version_ihl = (IPV8_VERSION << 4) | IPV8_MIN_IHL;
-	oiph->tot_len = htons((u16)(sizeof(*oiph) + sizeof(*ic) + payload_len));
-	oiph->id = iph->id;
-	oiph->ttl = 64;
-	oiph->protocol = IPPROTO_ICMP;
-	oiph->saddr_rn = iph->daddr_rn;
-	oiph->saddr_la = iph->daddr_la;
-	oiph->daddr_rn = iph->saddr_rn;
-	oiph->daddr_la = iph->saddr_la;
-	oiph->check = ipv8_hdr_calc_csum(oiph, sizeof(*oiph));
+	ipv8_build_hdr(skb_put(nskb, IPV8_MIN_HDR_LEN),
+		       saddr_rn, saddr_la, daddr_rn, daddr_la,
+		       64, IPPROTO_ICMP, id,
+		       (u16)(IPV8_MIN_IP4_LEN + sizeof(*ic) + payload_len));
 
 	ic = skb_put(nskb, sizeof(*ic));
 	memset(ic, 0, sizeof(*ic));
@@ -226,6 +220,6 @@ int ipv8_icmp_rcv(struct net *net, struct sk_buff *skb,
 	atomic64_inc(&ipv8_net_stats(net)->tx_packets);
 	atomic64_add(nskb->len, &ipv8_net_stats(net)->tx_bytes);
 
-	ipv8_icmp_xmit(net, nskb, oiph->daddr_rn, oiph->daddr_la);
+	ipv8_icmp_xmit(net, nskb, daddr_rn, daddr_la);
 	return 0;
 }

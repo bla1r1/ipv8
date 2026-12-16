@@ -11,6 +11,8 @@
 #include <linux/if_ether.h>
 #include <linux/netdevice.h>
 #include <linux/genetlink.h>
+#include <linux/ip.h>
+#include <net/ip.h>
 #include "ipv8_compat.h"
 #include <uapi/linux/ipv8.h>
 
@@ -159,11 +161,49 @@ int ipv8_genl_init(void);
 void ipv8_genl_exit(void);
 
 /* kernel/ipv8_main.c */
-int ipv8_hdr_csum_ok(const struct sk_buff *skb, unsigned int hlen);
 int ipv8_rcv_skb(struct sk_buff *skb);
-int ipv8_vrf_forward(struct sk_buff *skb, unsigned int hlen, __be32 daddr_rn,
-		     int oif);
-__sum16 ipv8_hdr_calc_csum(struct ipv8hdr *iph, unsigned int hlen);
+int ipv8_vrf_forward(struct sk_buff *skb, __be32 daddr_rn, int oif);
+
+/* Shim + inner IPv4 header helpers (draft-thain-ipv8-04). */
+static inline struct ipv8_shim *ipv8_shim_hdr(const struct sk_buff *skb)
+{
+	return (struct ipv8_shim *)skb->data;
+}
+
+static inline struct iphdr *ipv8_inner_ip4(const struct sk_buff *skb)
+{
+	return (struct iphdr *)(skb->data + IPV8_SHIM_LEN);
+}
+
+static inline bool ipv8_rn_is_drop(__be32 rn)
+{
+	u8 oct = (u8)(ntohl(rn) >> 24);
+
+	return oct == IPV8_RN_SYSTEM_MASK || oct == IPV8_RN_SYSTEM;
+}
+
+static inline void ipv8_build_hdr(void *buf, __be32 srn, __be32 sla,
+				  __be32 drn, __be32 dla, u8 ttl,
+				  u8 proto, __be16 id, u16 ip4_tot_len)
+{
+	struct ipv8_shim *shim = (struct ipv8_shim *)buf;
+	struct iphdr *ip4 = (struct iphdr *)((u8 *)buf + IPV8_SHIM_LEN);
+
+	shim->ver_cf = ipv8_shim_mk_ver_cf(IPV8_VERSION, 0);
+	shim->saddr_rn = srn;
+	shim->daddr_rn = drn;
+
+	memset(ip4, 0, sizeof(*ip4));
+	ip4->version = 4;
+	ip4->ihl = 5;
+	ip4->tot_len = htons(ip4_tot_len);
+	ip4->id = id;
+	ip4->ttl = ttl;
+	ip4->protocol = proto;
+	ip4->saddr = sla;
+	ip4->daddr = dla;
+	ip_send_check(ip4);
+}
 
 /* kernel/ipv8_tunnel.c */
 int ipv8_tunnel_init(void);
@@ -172,15 +212,18 @@ int ipv8_tunnel_xmit(struct net *net, struct sk_buff *skb, __be32 dst_v4);
 
 /* kernel/ipv8_icmp.c */
 void ipv8_icmp_send_error(struct net *net, struct sk_buff *orig_skb,
-			  const struct ipv8hdr *orig_iph, unsigned int orig_hlen,
-			  u8 type, u8 code);
+			  const struct ipv8_shim *orig_shim,
+			  const struct iphdr *orig_ip4,
+			  unsigned int orig_hlen, u8 type, u8 code);
 int ipv8_icmp_rcv(struct net *net, struct sk_buff *skb,
-		  const struct ipv8hdr *iph, unsigned int hlen);
+		  const struct ipv8_shim *shim, const struct iphdr *ip4,
+		  unsigned int hlen);
 
 /* kernel/ipv8_sock.c */
 int ipv8_sock_init(void);
 void ipv8_sock_exit(void);
 int ipv8_sock_rcv(struct net *net, struct sk_buff *skb,
-		  const struct ipv8hdr *iph, unsigned int hlen);
+		  const struct ipv8_shim *shim, const struct iphdr *ip4,
+		  unsigned int hlen);
 
 #endif /* _IPV8_INTERNAL_H */

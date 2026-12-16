@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-/* IPv8-over-IPv4 tunnel: encapsulation and decapsulation (draft-thain-ipv8-03 §8.6, §11.8). */
+/* IPv8 8-over-4 transport: encapsulation and decapsulation (draft-thain-ipv8-04 §7.3, §11.11). */
 #include <linux/module.h>
 #include <linux/skbuff.h>
 #include <linux/ip.h>

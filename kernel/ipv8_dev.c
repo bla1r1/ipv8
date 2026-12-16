@@ -80,36 +80,43 @@ int ipv8_dev_xmit_oif(struct net *net, struct sk_buff *skb, int oif,
 
 static netdev_tx_t ipv8_xmit(struct sk_buff *skb, struct net_device *dev)
 {
-	struct ipv8hdr _iph, *iph;
+	u8 hdr_buf[IPV8_SHIM_LEN + 60];
+	struct ipv8_shim *shim;
+	struct iphdr *ip4;
 	struct ipv8_route *rt;
-	unsigned int hlen;
+	unsigned int ip4_len, hlen;
 	u8 fwd_mode;
 	int oif;
 	__be32 nexthop_la;
 	__be32 tunnel_v4_dst;
-
 	struct ipv8_stats *st = ipv8_net_stats(dev_net(dev));
 
 	if (skb->len < IPV8_MIN_HDR_LEN)
 		goto drop;
 
-	iph = skb_header_pointer(skb, 0, sizeof(_iph), &_iph);
-	if (!iph)
+	shim = skb_header_pointer(skb, 0, IPV8_MIN_HDR_LEN, hdr_buf);
+	if (!shim)
 		goto drop;
 
-	if (ipv8_ver(iph) != IPV8_VERSION)
+	ip4 = (struct iphdr *)((u8 *)shim + IPV8_SHIM_LEN);
+	if (ipv8_shim_ver(shim) != IPV8_VERSION ||
+	    ip4->version != 4 || ip4->ihl < 5)
 		goto drop;
 
-	hlen = ipv8_hdr_len(iph);
-	if (ipv8_hdrlen(iph) < IPV8_MIN_IHL || hlen > skb->len)
+	ip4_len = ip4->ihl * 4;
+	hlen = IPV8_SHIM_LEN + ip4_len;
+	if (hlen > skb->len || ntohs(ip4->tot_len) < ip4_len)
 		goto drop;
-	if (ntohs(iph->tot_len) < hlen)
+
+	shim = skb_header_pointer(skb, 0, hlen, hdr_buf);
+	if (!shim)
 		goto drop;
-	if (!ipv8_hdr_csum_ok(skb, hlen))
+	ip4 = (struct iphdr *)((u8 *)shim + IPV8_SHIM_LEN);
+	if (ip_fast_csum((const void *)ip4, ip4->ihl) != 0)
 		goto drop;
 
 	rcu_read_lock();
-	rt = ipv8_fib_lookup(dev_net(dev), iph->daddr_rn, iph->daddr_la);
+	rt = ipv8_fib_lookup(dev_net(dev), shim->daddr_rn, ip4->daddr);
 	if (!rt) {
 		rcu_read_unlock();
 		goto drop;
@@ -117,14 +124,14 @@ static netdev_tx_t ipv8_xmit(struct sk_buff *skb, struct net_device *dev)
 	fwd_mode = rt->fwd_mode;
 	oif = rt->oif;
 	tunnel_v4_dst = rt->tunnel_v4_dst;
-	nexthop_la = rt->gw_la ? rt->gw_la : iph->daddr_la;
+	nexthop_la = rt->gw_la ? rt->gw_la : ip4->daddr;
 	rcu_read_unlock();
 
 	atomic64_inc(&st->tx_packets);
 	atomic64_add(skb->len, &st->tx_bytes);
 
 	if (fwd_mode == IPV8_FWD_VRF) {
-		ipv8_vrf_forward(skb, hlen, iph->daddr_rn, oif);
+		ipv8_vrf_forward(skb, shim->daddr_rn, oif);
 		return NETDEV_TX_OK;
 	}
 
@@ -134,7 +141,7 @@ static netdev_tx_t ipv8_xmit(struct sk_buff *skb, struct net_device *dev)
 	}
 
 	if (oif > 0 && oif != dev->ifindex) {
-		if (ipv8_dev_xmit_oif(dev_net(dev), skb, oif, iph->daddr_rn,
+		if (ipv8_dev_xmit_oif(dev_net(dev), skb, oif, shim->daddr_rn,
 				      nexthop_la, true) < 0) {
 			dev->stats.tx_dropped++;
 			atomic64_inc(&st->rx_dropped);
@@ -189,7 +196,7 @@ static void ipv8_setup(struct net_device *dev)
 	dev->hard_header_len = 0;
 	dev->addr_len = 0;
 	dev->header_ops = NULL;
-	dev->mtu = 1500;
+	dev->mtu = 9000;
 	dev->flags = IFF_NOARP;
 	dev->priv_flags |= IFF_LIVE_ADDR_CHANGE;
 	netif_keep_dst(dev);

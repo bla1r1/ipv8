@@ -10,7 +10,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 KO = ROOT / "kernel" / "ipv8.ko"
 CTL = ROOT / "build" / "ipv8ctl"
-ETH_P_IPV8 = 0x8080
+ETH_P_IPV8 = 0x88B5
 IPPROTO_IPV8 = 253
 
 
@@ -25,10 +25,11 @@ def csum16(data: bytes) -> int:
 
 def build_ipv8_pkt(src_rn: int, src_la: bytes, dst_rn: int, dst_la: bytes,
                    proto: int, ttl: int, payload: bytes) -> bytes:
-    tot_len = 28 + len(payload)
-    hdr0 = struct.pack(
-        "!BBHHHBBH4s4s4s4s",
-        (8 << 4) | 7,  # version=8, ihl=7 (28 bytes)
+    shim = struct.pack("!III", 8 << 28, src_rn, dst_rn)
+    tot_len = 20 + len(payload)
+    ip4_0 = struct.pack(
+        "!BBHHHBBH4s4s",
+        0x45,          # version=4, ihl=5 (20 bytes)
         0,             # tos
         tot_len,
         0x1234,        # id
@@ -36,14 +37,12 @@ def build_ipv8_pkt(src_rn: int, src_la: bytes, dst_rn: int, dst_la: bytes,
         ttl,
         proto,
         0,             # check placeholder
-        struct.pack("!I", src_rn),
         src_la,
-        struct.pack("!I", dst_rn),
         dst_la,
     )
-    chk = csum16(hdr0)
-    hdr = hdr0[:10] + struct.pack("!H", chk) + hdr0[12:]
-    return hdr + payload
+    chk = csum16(ip4_0)
+    ip4 = ip4_0[:10] + struct.pack("!H", chk) + ip4_0[12:]
+    return shim + ip4 + payload
 
 
 def build_icmp_echo() -> bytes:
@@ -83,7 +82,7 @@ def main():
         s_ip.sendto(pkt_v4compat, ("127.0.0.1", 0))
         s_ip.close()
 
-        # Test B: Native ETH_P_IPV8 (0x8080) on lo -> FIB match -> 8-in-4 tunnel encap -> decap
+        # Test B: Native ETH_P_IPV8 (0x88B5) on lo -> FIB match -> 8-in-4 tunnel encap -> decap
         pkt_native = build_ipv8_pkt(
             64512, socket.inet_aton("10.0.0.2"),
             64512, socket.inet_aton("10.0.0.1"),

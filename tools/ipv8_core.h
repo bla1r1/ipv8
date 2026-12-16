@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0 */
-/* Userspace core helpers for IPv8 (draft-thain-ipv8-03). */
+/* Userspace core helpers for IPv8 (draft-thain-ipv8-04). */
 #ifndef IPV8_CORE_H
 #define IPV8_CORE_H
 
@@ -37,18 +37,18 @@ bool ipv8_addr_parse(const char *str, uint32_t *rn, uint32_t *la);
 /* Parse "<RN>-<LA>/<len>" into parsed. Returns true on success. */
 bool ipv8_prefix_parse(const char *str, struct ipv8_parsed *out);
 
-/* RFC 1071 16-bit one's complement checksum over the header. */
-uint16_t ipv8_hdr_checksum(const struct ipv8hdr *hdr);
+/* RFC 1071 16-bit one's complement checksum over an IPv4 header. */
+uint16_t ipv8_ip4_checksum(const void *ip4_hdr, size_t ihl_bytes);
 
 /*
- * Validate a header: version == 8, ihl >= 7, header length consistent with
- * tot_len, and checksum correct (when check != 0).
- * Returns true when valid.
+ * Validate an IPv8 packet (12-byte shim followed by IPv4 header):
+ * shim version == 8, inner IPv4 version == 4, ihl >= 5, tot_len consistent,
+ * and inner IPv4 header checksum valid.
  */
-bool ipv8_hdr_validate(const struct ipv8hdr *hdr);
+bool ipv8_pkt_validate(const void *pkt, size_t pkt_len);
 
-/* True when both RNs are zero (IPv4-compatible address pair). */
-bool ipv8_is_ipv4_compatible(const struct ipv8hdr *hdr);
+/* True when Destination Route Number is zero (IPv4-Compatible Form). */
+bool ipv8_is_ipv4_compatible(const struct ipv8_shim *shim);
 
 /* Reserved-RN helpers (host order). */
 bool ipv8_rn_is_reserved(uint32_t rn);

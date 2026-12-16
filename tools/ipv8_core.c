@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-/* Userspace core helpers for IPv8 (draft-thain-ipv8-03). */
+/* Userspace core helpers for IPv8 (draft-thain-ipv8-04). */
 #include "ipv8_core.h"
 
 #include <errno.h>
@@ -7,8 +7,6 @@
 #include <string.h>
 
 #define RN_DEC_MAX	0x00ffffffu
-
-static uint16_t be16(uint16_t x) { return __builtin_bswap16(x); }
 
 static bool num(const char *s, const char *end, uint32_t max, uint32_t *out)
 {
@@ -198,18 +196,18 @@ bool ipv8_addr_parse(const char *str, uint32_t *rn, uint32_t *la)
 		*la = out.la;
 	return true;
 }
-uint16_t ipv8_hdr_checksum(const struct ipv8hdr *hdr)
+uint16_t ipv8_ip4_checksum(const void *ip4_hdr, size_t ihl_bytes)
 {
-	const uint8_t *p = (const uint8_t *)hdr;
+	const uint8_t *p = (const uint8_t *)ip4_hdr;
 	uint32_t sum = 0;
-	size_t i, len = sizeof(struct ipv8hdr);
+	size_t i;
 
-	if (!hdr)
+	if (!ip4_hdr || ihl_bytes < IPV8_MIN_IP4_LEN || (ihl_bytes % 4) != 0)
 		return 0;
-	for (i = 0; i + 1 < len; i += 2) {
+	for (i = 0; i + 1 < ihl_bytes; i += 2) {
 		uint16_t w = (uint16_t)((p[i] << 8) | p[i + 1]);
 
-		if (i == (size_t)offsetof(struct ipv8hdr, check))
+		if (i == 10) /* IPv4 checksum field */
 			w = 0;
 		sum += w;
 	}
@@ -218,32 +216,38 @@ uint16_t ipv8_hdr_checksum(const struct ipv8hdr *hdr)
 	return (uint16_t)(~sum & 0xffffu);
 }
 
-bool ipv8_hdr_validate(const struct ipv8hdr *hdr)
+bool ipv8_pkt_validate(const void *pkt, size_t pkt_len)
 {
-	uint32_t ihl, hlen;
+	const struct ipv8_shim *shim;
+	const uint8_t *ip4;
+	uint32_t ihl_bytes, tot_len;
+	uint16_t csum;
 
-	if (!hdr)
+	if (!pkt || pkt_len < IPV8_MIN_HDR_LEN)
 		return false;
-	if (ipv8_ver(hdr) != IPV8_VERSION)
+	shim = (const struct ipv8_shim *)pkt;
+	if (ipv8_shim_ver(shim) != IPV8_VERSION)
 		return false;
-	ihl = ipv8_hdrlen(hdr);
-	if (ihl < IPV8_MIN_IHL)
+	ip4 = (const uint8_t *)pkt + IPV8_SHIM_LEN;
+	if ((ip4[0] >> 4) != 4)
 		return false;
-	hlen = ihl * 4;
-	if (hlen < IPV8_MIN_HDR_LEN)
+	ihl_bytes = (uint32_t)(ip4[0] & 0x0f) * 4u;
+	if (ihl_bytes < IPV8_MIN_IP4_LEN || IPV8_SHIM_LEN + ihl_bytes > pkt_len)
 		return false;
-	if (be16(hdr->tot_len) < hlen)
+	tot_len = ((uint32_t)ip4[2] << 8) | ip4[3];
+	if (tot_len < ihl_bytes || IPV8_SHIM_LEN + tot_len > pkt_len)
 		return false;
-	if (hdr->check != 0 && be16(hdr->check) != ipv8_hdr_checksum(hdr))
+	csum = (uint16_t)(((uint16_t)ip4[10] << 8) | ip4[11]);
+	if (csum != 0 && csum != ipv8_ip4_checksum(ip4, ihl_bytes))
 		return false;
 	return true;
 }
 
-bool ipv8_is_ipv4_compatible(const struct ipv8hdr *hdr)
+bool ipv8_is_ipv4_compatible(const struct ipv8_shim *shim)
 {
-	if (!hdr)
+	if (!shim)
 		return false;
-	return hdr->saddr_rn == 0 && hdr->daddr_rn == 0;
+	return shim->daddr_rn == 0;
 }
 
 bool ipv8_rn_is_reserved(uint32_t rn)
@@ -252,7 +256,11 @@ bool ipv8_rn_is_reserved(uint32_t rn)
 
 	return oct == IPV8_RN_PRIVATE_INTERNAL ||
 	       oct == IPV8_RN_RINE_PEERING ||
-	       oct == IPV8_RN_INTERIOR_LINK;
+	       oct == IPV8_RN_ROUTE_CONNECT ||
+	       oct == IPV8_RN_SCOPED ||
+	       oct == IPV8_RN_EXPERIMENTAL ||
+	       oct == IPV8_RN_SYSTEM_MASK ||
+	       oct == IPV8_RN_SYSTEM;
 }
 
 const char *ipv8_rn_reserved_name(uint32_t rn)
@@ -261,11 +269,19 @@ const char *ipv8_rn_reserved_name(uint32_t rn)
 
 	switch (oct) {
 	case IPV8_RN_PRIVATE_INTERNAL:
-		return "private-internal";
+		return "private";
 	case IPV8_RN_RINE_PEERING:
 		return "rine-peering";
-	case IPV8_RN_INTERIOR_LINK:
-		return "interior-link";
+	case IPV8_RN_ROUTE_CONNECT:
+		return "route-connect";
+	case IPV8_RN_SCOPED:
+		return "scoped";
+	case IPV8_RN_EXPERIMENTAL:
+		return "experimental";
+	case IPV8_RN_SYSTEM_MASK:
+		return "system-mask";
+	case IPV8_RN_SYSTEM:
+		return "system";
 	default:
 		return NULL;
 	}

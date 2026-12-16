@@ -26,7 +26,7 @@ static void usage(void)
 		"  ipv8ctl addr del <RN-LA[/len]> [dev <ifname>]\n"
 		"  ipv8ctl addr list\n"
 		"  ipv8ctl route add <RN-LA[/len]> [dev <ifname>] [mode native|vrf]\n"
-		"                  [via4 <ipv4>]\n"
+		"                  [gw <ipv4>] [via4 <ipv4>]\n"
 		"  ipv8ctl route del <RN-LA[/len]>\n"
 		"  ipv8ctl route get <RN-LA>\n"
 		"  ipv8ctl route list\n"
@@ -273,8 +273,8 @@ static int cmd_route_add(int fd, uint16_t fam, int argc, char **argv)
 	struct nlmsghdr *n;
 	struct ipv8_parsed p;
 	uint32_t ifindex = 0, mode = IPV8_FWD_NATIVE;
-	uint32_t via4 = 0;
-	bool has_via4 = false;
+	uint32_t gw_la = 0, via4 = 0;
+	bool has_gw = false, has_via4 = false;
 	int i;
 
 	if (argc < 1 || !ipv8_prefix_parse(argv[0], &p)) {
@@ -300,6 +300,13 @@ static int cmd_route_add(int fd, uint16_t fam, int argc, char **argv)
 				fprintf(stderr, "ipv8ctl: bad mode '%s'\n", argv[i]);
 				return -1;
 			}
+		} else if (!strcmp(argv[i], "gw") && i + 1 < argc) {
+			if (!ipv8_la_parse(argv[++i], &gw_la)) {
+				fprintf(stderr, "ipv8ctl: bad gw ipv4 address '%s'\n",
+					argv[i]);
+				return -1;
+			}
+			has_gw = true;
 		} else if (!strcmp(argv[i], "via4") && i + 1 < argc) {
 			if (!ipv8_la_parse(argv[++i], &via4)) {
 				fprintf(stderr, "ipv8ctl: bad ipv4 address '%s'\n",
@@ -321,6 +328,8 @@ static int cmd_route_add(int fd, uint16_t fam, int argc, char **argv)
 	add_u32(n, IPV8_ATTR_PREFIX, p.has_prefix ? p.prefix_len : 32u);
 	add_u32(n, IPV8_ATTR_FWD_MODE, mode);
 	add_u32(n, IPV8_ATTR_IFINDEX, ifindex);
+	if (has_gw)
+		add_be32(n, IPV8_ATTR_GW_LA, gw_la);
 	if (has_via4)
 		add_be32(n, IPV8_ATTR_TUNNEL_V4, via4);
 	if (nl_send(fd, n))
