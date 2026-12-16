@@ -143,20 +143,20 @@ static void ipv8_arp_v4_send(struct net_device *dev, __be32 tla)
 	dev_queue_xmit(skb);
 }
 
-static void ipv8_arp_send_probe(struct ipv8_arp_pending *p,
-				struct net_device *dev)
+static void ipv8_arp_send_probe(struct net *net, struct net_device *dev,
+				int oif, __be32 rn, __be32 la, bool v4_probing)
 {
-	if (!p->v4_probing) {
+	if (!v4_probing) {
 		u8 zmac[ETH_ALEN] = { 0 };
 		__be32 srn = 0, sla = 0;
 
 		rcu_read_lock();
-		ipv8_addr_pick_src(p->net, &srn, &sla, p->oif);
+		ipv8_addr_pick_src(net, &srn, &sla, oif);
 		rcu_read_unlock();
 		ipv8_arp8_send(dev, ARPOP_REQUEST, dev->broadcast,
-			       srn, sla, zmac, p->rn, p->la);
+			       srn, sla, zmac, rn, la);
 	} else {
-		ipv8_arp_v4_send(dev, p->la);
+		ipv8_arp_v4_send(dev, la);
 	}
 }
 
@@ -164,7 +164,10 @@ static void ipv8_arp_timer(struct timer_list *t)
 {
 	struct ipv8_arp_pending *p = ipv8_from_timer(p, t, timer);
 	struct net_device *dev = NULL;
-	bool drop_all = false;
+	struct net *net = NULL;
+	int oif = 0;
+	__be32 rn = 0, la = 0;
+	bool v4_probing = false, drop_all = false;
 
 	spin_lock_bh(&ipv8_arp_lock);
 	if (list_empty(&p->list)) {
@@ -191,6 +194,11 @@ static void ipv8_arp_timer(struct timer_list *t)
 			list_del_init(&p->list);
 			drop_all = true;
 		} else {
+			net = p->net;
+			oif = p->oif;
+			rn = p->rn;
+			la = p->la;
+			v4_probing = p->v4_probing;
 			mod_timer(&p->timer,
 				  jiffies + msecs_to_jiffies(IPV8_ARP_PROBE_MS));
 		}
@@ -203,7 +211,7 @@ static void ipv8_arp_timer(struct timer_list *t)
 		return;
 	}
 
-	ipv8_arp_send_probe(p, dev);
+	ipv8_arp_send_probe(net, dev, oif, rn, la, v4_probing);
 	dev_put(dev);
 }
 
@@ -291,7 +299,8 @@ int ipv8_arp_resolve_xmit(struct net *net, struct net_device *out,
 	spin_unlock_bh(&ipv8_arp_lock);
 
 	if (send_now)
-		ipv8_arp_send_probe(p, out);
+		ipv8_arp_send_probe(net, out, out->ifindex, daddr_rn,
+				    daddr_la, false);
 	return 0;
 }
 

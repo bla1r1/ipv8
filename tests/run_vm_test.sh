@@ -214,6 +214,12 @@ ipv8ctl route del 64513-10.0.0.0/24 || { echo "=== VM_TEST_FAIL: vrf route del =
 ipv8ctl route del 64512-10.0.0.0/24 || { echo "=== VM_TEST_FAIL: route del ==="; poweroff -f; }
 rmmod ipv8 || { echo "=== VM_TEST_FAIL: rmmod ==="; poweroff -f; }
 
+echo "=== Reload/unload stress check (clean teardown & re-init) ==="
+insmod /ipv8.ko || { echo "=== VM_TEST_FAIL: reload insmod ==="; poweroff -f; }
+ipv8ctl route add '127.1.*.*-10.0.0.0/8' via4 127.0.0.1 mode native || { echo "=== VM_TEST_FAIL: reload route add ==="; poweroff -f; }
+ipv8ctl addr add 127.1.0.1-10.0.0.1/24 dev ipv80 || { echo "=== VM_TEST_FAIL: reload addr add ==="; poweroff -f; }
+rmmod ipv8 || { echo "=== VM_TEST_FAIL: reload rmmod ==="; poweroff -f; }
+
 echo "=== Kernel dmesg (ipv8) ==="
 dmesg | grep -E "ipv8|BUG:|WARNING:|Call Trace|Oops" || true
 
