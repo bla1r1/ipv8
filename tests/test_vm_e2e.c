@@ -864,6 +864,73 @@ static int run_v8_pmtud_probe(uint32_t rn, uint32_t la, uint32_t drn,
 	return 0;
 }
 
+static int run_dns8_query(uint32_t srv_ip, uint16_t port,
+			  const char *qname, uint32_t expected_ip)
+{
+	uint8_t req[256], rsp[512];
+	size_t pos = 12;
+	const char *p = qname;
+	struct sockaddr_in sa;
+	struct timeval tv = { .tv_sec = 2, .tv_usec = 0 };
+	int fd;
+	ssize_t n;
+	uint32_t got_be, got;
+
+	memset(req, 0, sizeof(req));
+	req[0] = 0x12;
+	req[1] = 0x34;
+	req[2] = 0x01;
+	req[5] = 0x01;
+	while (*p) {
+		const char *dot = strchr(p, '.');
+		size_t len = dot ? (size_t)(dot - p) : strlen(p);
+
+		if (pos + 1 + len + 5 >= sizeof(req))
+			return 1;
+		req[pos++] = (uint8_t)len;
+		memcpy(req + pos, p, len);
+		pos += len;
+		p += len;
+		if (*p == '.')
+			p++;
+	}
+	req[pos++] = 0x00;
+	req[pos++] = 0x00;
+	req[pos++] = 0x01; /* A */
+	req[pos++] = 0x00;
+	req[pos++] = 0x01; /* IN */
+
+	fd = socket(AF_INET, SOCK_DGRAM, 0);
+	if (fd < 0)
+		return 1;
+	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	memset(&sa, 0, sizeof(sa));
+	sa.sin_family = AF_INET;
+	sa.sin_port = htons(port);
+	sa.sin_addr.s_addr = htonl(srv_ip);
+
+	if (sendto(fd, req, pos, 0, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
+		close(fd);
+		return 1;
+	}
+	n = recv(fd, rsp, sizeof(rsp), 0);
+	close(fd);
+	if (n < (ssize_t)(pos + 16) || (rsp[3] & 0x0Fu) != 0 || rsp[7] < 1) {
+		fprintf(stderr, "dns8-query: bad reply for %s (n=%zd)\n",
+			qname, n);
+		return 1;
+	}
+	memcpy(&got_be, rsp + n - 4, 4);
+	got = ntohl(got_be);
+	if (got != expected_ip) {
+		fprintf(stderr, "dns8-query: %s got 0x%08x != 0x%08x\n",
+			qname, got, expected_ip);
+		return 1;
+	}
+	printf("dns8-query: %s -> 0x%08x ok\n", qname, got);
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	uint32_t rn = 0, la = 0, drn = 0, dla = 0;
@@ -986,6 +1053,15 @@ int main(int argc, char **argv)
 		    !parse_port(argv[6], &port))
 			return 1;
 		return run_tcp_stream_cli(rn, la, drn, dla, port);
+	}
+
+	if (argc == 6 && !strcmp(argv[1], "dns8-query")) {
+		uint32_t srv_ip = 0, exp_ip = 0;
+
+		if (!parse_la(argv[2], &srv_ip) || !parse_port(argv[3], &port) ||
+		    !parse_la(argv[5], &exp_ip))
+			return 1;
+		return run_dns8_query(srv_ip, port, argv[4], exp_ip);
 	}
 
 usage:

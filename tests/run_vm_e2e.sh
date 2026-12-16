@@ -8,10 +8,13 @@ KREL="$(uname -r)"
 KO="$ROOT/kernel/ipv8.ko"
 CTL="$ROOT/build/ipv8ctl"
 E2E="$ROOT/build/test_vm_e2e"
+DNS8D="$ROOT/build/dns8d"
+XLATE8D="$ROOT/build/xlate8d"
+BGP8D="$ROOT/build/bgp8d"
 VETH="/lib/modules/$KREL/kernel/drivers/net/veth.ko.zst"
 VETH_DIR="/lib/modules/$KREL/kernel/drivers/net/veth"
 
-for f in "$KERNEL" "$KO" "$CTL" "$E2E"; do
+for f in "$KERNEL" "$KO" "$CTL" "$E2E" "$DNS8D" "$XLATE8D" "$BGP8D"; do
   if [[ ! -f "$f" ]]; then
     echo "missing required file: $f" >&2
     exit 1
@@ -35,7 +38,7 @@ TMP="$(mktemp -d /tmp/ipv8-e2e.XXXXXX)"
 trap 'rm -rf "$TMP"' EXIT
 
 INITRD_DIR="$TMP/root"
-mkdir -p "$INITRD_DIR"/{bin,sbin,dev,proc,sys,usr/lib,lib/modules,var/run/netns}
+mkdir -p "$INITRD_DIR"/{bin,sbin,dev,proc,sys,tmp,usr/lib,lib/modules,var/run/netns}
 ln -s usr/lib "$INITRD_DIR/lib"
 ln -s usr/lib "$INITRD_DIR/lib64"
 ln -s lib "$INITRD_DIR/usr/lib64"
@@ -61,11 +64,17 @@ cp -L /bin/ip "$INITRD_DIR/sbin/ip"
 copy_libs /bin/ip
 copy_libs "$CTL"
 copy_libs "$E2E"
+copy_libs "$DNS8D"
+copy_libs "$XLATE8D"
+copy_libs "$BGP8D"
 copy_libs "$INITRD_DIR/bin/busybox" || true
 
 cp "$KO" "$INITRD_DIR/ipv8.ko"
 cp "$CTL" "$INITRD_DIR/bin/ipv8ctl"
 cp "$E2E" "$INITRD_DIR/bin/test_vm_e2e"
+cp "$DNS8D" "$INITRD_DIR/bin/dns8d"
+cp "$XLATE8D" "$INITRD_DIR/bin/xlate8d"
+cp "$BGP8D" "$INITRD_DIR/bin/bgp8d"
 if [[ "$VETH_SRC" == *.zst ]]; then
   zstd -dc "$VETH_SRC" > "$INITRD_DIR/lib/modules/veth.ko"
 else
@@ -408,6 +417,34 @@ if /sbin/ip netns exec clientA test_vm_e2e v8-send 127.10.0.1 10.0.0.1 127.10.0.
   fail "outside interface allowed 127.x egress"
 fi
 /sbin/ip netns exec clientA ipv8ctl dev set cA0 outside off || fail "dev outside off"
+
+echo "=== Userspace daemons E2E: bgp8d, xlate8d, dns8d ==="
+/sbin/ip netns exec ipv8R2 bgp8d --listen 192.168.20.2:1790 --asn 64513 --nh4 192.168.20.2 --dev r2C --export 64588-10.88.0.0/24 &
+P_BGP2=$!
+/sbin/ip netns exec ipv8R1 bgp8d --connect 192.168.20.2:1790 --asn 64512 --nh4 192.168.10.1 --dev r1C --export 64577-10.77.0.0/24 || fail "bgp8d r1"
+wait "$P_BGP2" || fail "bgp8d r2"
+/sbin/ip netns exec ipv8R1 ipv8ctl route list | grep -q "64588-10.88.0.0/24.*via4 192.168.20.2" || fail "bgp8d r1 route"
+/sbin/ip netns exec ipv8R2 ipv8ctl route list | grep -q "64577-10.77.0.0/24.*via4 192.168.10.1" || fail "bgp8d r2 route"
+
+/sbin/ip netns exec ipv8R1 xlate8d --rule 64599-10.99.0.0/24,dev=r1C,via4=192.168.20.2,mode=native --max-events 1 &
+P_XL=$!
+sleep 1
+/sbin/ip netns exec clientA test_vm_e2e v8-send 64512 10.0.0.1 64599 10.99.0.1 7007 2>/dev/null || true
+wait "$P_XL" || fail "xlate8d upcall"
+/sbin/ip netns exec ipv8R1 ipv8ctl route list | grep -q "64599-10.99.0.0/24.*via4 192.168.20.2" || fail "xlate8d installed route"
+
+cat > /tmp/dns8.zone <<'ZEOF'
+local.zone 64512-10.0.0.1
+pub.inet 0-8.8.8.8
+remote.zone 64513-10.0.0.2
+ZEOF
+/sbin/ip netns exec clientA dns8d --client-rn 64512 --zone /tmp/dns8.zone --listen 127.0.0.1 --port 5353 --max-queries 3 &
+P_DNS=$!
+sleep 1
+/sbin/ip netns exec clientA test_vm_e2e dns8-query 127.0.0.1 5353 local.zone 10.0.0.1 || fail "dns8d own-rn"
+/sbin/ip netns exec clientA test_vm_e2e dns8-query 127.0.0.1 5353 pub.inet 8.8.8.8 || fail "dns8d rn0"
+/sbin/ip netns exec clientA test_vm_e2e dns8-query 127.0.0.1 5353 remote.zone 198.18.0.1 || fail "dns8d handle"
+wait "$P_DNS" || fail "dns8d exit"
 
 for ns in clientA clientA2 ipv8R1 coreV4 ipv8R2 clientB; do
   /sbin/ip netns del "$ns" || fail "netns del $ns"
