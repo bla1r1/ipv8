@@ -25,6 +25,7 @@ struct bgp8_route {
 	uint32_t		asn;
 	uint32_t		as_path_len;
 	uint32_t		med;
+	uint32_t		cost_factor;	/* BGP8x scalar CF (0 = unset) */
 };
 
 struct bgp8_rib {
@@ -56,5 +57,25 @@ size_t bgp8_format_large_comm(char *buf, size_t cap, uint32_t asn, uint32_t rn);
 /* Serialize / parse a BGP8 control message line (terminated by '\n'). */
 size_t bgp8_msg_format(char *buf, size_t cap, const struct bgp8_route *msg);
 bool bgp8_msg_parse(const char *line, struct bgp8_route *out);
+
+/* RFC 4271 / RFC 4760 / RFC 8092 binary BGP8 wire framing. */
+#define BGP8_RFC_HDR_LEN	19u
+#define BGP8_RFC_OPEN		1u
+#define BGP8_RFC_UPDATE		2u
+#define BGP8_RFC_KEEPALIVE	4u
+
+size_t bgp8_rfc_encode_open(uint8_t *buf, size_t cap, uint16_t asn,
+			    uint32_t bgp_id, bool cap_mp_ipv8,
+			    bool cap_bgp8x);
+bool bgp8_rfc_decode_open(const uint8_t *buf, size_t len, uint16_t *asn,
+			  uint32_t *bgp_id, bool *cap_mp_ipv8,
+			  bool *cap_bgp8x);
+
+size_t bgp8_rfc_encode_keepalive(uint8_t *buf, size_t cap);
+
+size_t bgp8_rfc_encode_update(uint8_t *buf, size_t cap,
+			      const struct bgp8_route *msg);
+bool bgp8_rfc_decode_update(const uint8_t *buf, size_t len,
+			    struct bgp8_route *out);
 
 #endif /* IPV8_BGP8_CORE_H */

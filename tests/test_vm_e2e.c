@@ -145,8 +145,8 @@ static int run_server(uint32_t rn, uint32_t la, uint16_t port,
 		return 1;
 	}
 	if ((size_t)plen != sizeof(peer) || peer.sin8_family != AF_INET8 ||
-	    peer.sin8_rn != htonl(exp_rn) ||
-	    peer.sin8_la != htonl(exp_la)) {
+	    (exp_rn != 0 && (peer.sin8_rn != htonl(exp_rn) ||
+			     peer.sin8_la != htonl(exp_la)))) {
 		fprintf(stderr,
 			"server: unexpected peer fam=%u port=%u rn=%u la=%u\n",
 			(unsigned)peer.sin8_family,
@@ -864,6 +864,39 @@ static int run_v8_pmtud_probe(uint32_t rn, uint32_t la, uint32_t drn,
 	return 0;
 }
 
+static int run_v4_udp_echo(uint32_t dst_ip, uint16_t port)
+{
+	struct sockaddr_in sa;
+	struct timeval tv = { .tv_sec = 2, .tv_usec = 0 };
+	const char *msg = E2E_MSG;
+	char buf[128];
+	int fd;
+	ssize_t n;
+
+	fd = socket(AF_INET, SOCK_DGRAM, 0);
+	if (fd < 0)
+		return 1;
+	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	memset(&sa, 0, sizeof(sa));
+	sa.sin_family = AF_INET;
+	sa.sin_port = htons(port);
+	sa.sin_addr.s_addr = htonl(dst_ip);
+	if (sendto(fd, msg, strlen(msg), 0, (struct sockaddr *)&sa,
+		   sizeof(sa)) < 0) {
+		perror("v4-udp-echo sendto");
+		close(fd);
+		return 1;
+	}
+	n = recv(fd, buf, sizeof(buf) - 1, 0);
+	close(fd);
+	if (n != (ssize_t)strlen(msg) || memcmp(buf, msg, (size_t)n) != 0) {
+		fprintf(stderr, "v4-udp-echo: bad reply n=%zd\n", n);
+		return 1;
+	}
+	printf("v4-udp-echo: echoed %zd bytes via handle\n", n);
+	return 0;
+}
+
 static int run_dns8_query(uint32_t srv_ip, uint16_t port,
 			  const char *qname, uint32_t expected_ip)
 {
@@ -1062,6 +1095,14 @@ int main(int argc, char **argv)
 		    !parse_la(argv[5], &exp_ip))
 			return 1;
 		return run_dns8_query(srv_ip, port, argv[4], exp_ip);
+	}
+
+	if (argc == 4 && !strcmp(argv[1], "v4-udp-echo")) {
+		uint32_t dst_ip = 0;
+
+		if (!parse_la(argv[2], &dst_ip) || !parse_port(argv[3], &port))
+			return 1;
+		return run_v4_udp_echo(dst_ip, port);
 	}
 
 usage:

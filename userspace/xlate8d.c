@@ -10,12 +10,18 @@
 #include "nl8.h"
 #include "xlate8_core.h"
 
+#include <arpa/inet.h>
 #include <errno.h>
+#include <linux/if_ether.h>
+#include <linux/if_packet.h>
 #include <net/if.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+#include <sys/socket.h>
 
 #define MAX_RULES	64
 
@@ -89,23 +95,66 @@ static const struct xlate8_rule *match_rule(const struct xlate8_rule *rules,
 	return NULL;
 }
 
+static bool parse_mac(const char *s, uint8_t mac[6])
+{
+	unsigned int b[6];
+	int i;
+
+	if (sscanf(s, "%x:%x:%x:%x:%x:%x",
+		   &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) != 6)
+		return false;
+	for (i = 0; i < 6; i++) {
+		if (b[i] > 0xFFu)
+			return false;
+		mac[i] = (uint8_t)b[i];
+	}
+	return true;
+}
+
+static int open_pkt_sock(uint32_t ifindex, uint16_t proto_host)
+{
+	struct sockaddr_ll sll;
+	int fd;
+
+	fd = socket(AF_PACKET, SOCK_DGRAM, htons(proto_host));
+	if (fd < 0)
+		return -1;
+	memset(&sll, 0, sizeof(sll));
+	sll.sll_family = AF_PACKET;
+	sll.sll_protocol = htons(proto_host);
+	sll.sll_ifindex = (int)ifindex;
+	if (bind(fd, (struct sockaddr *)&sll, sizeof(sll)) < 0) {
+		close(fd);
+		return -1;
+	}
+	return fd;
+}
+
 static void usage(void)
 {
 	fprintf(stderr,
 		"usage: xlate8d [--outside <ifname>]... "
 		"[--rule <RN-LA/len>,dev=<if>,via4=<ip>,gw=<ip>,mode=native|vrf]... "
+		"[--handle <cli_ip>,<handle_ip>,<RN-LA>]... "
+		"[--bridge <v4_if>,<v8_if>,<own_rn>,<v8_dst_mac>,<v4_dst_mac>] "
 		"[--max-events <n>]\n");
 }
 
 int main(int argc, char **argv)
 {
 	struct nl8_ctx nl;
+	struct xlate8_table xtbl;
 	struct xlate8_rule rules[MAX_RULES];
 	size_t nrules = 0;
 	long max_events = -1;
 	long handled = 0;
+	bool bridge_on = false;
+	uint32_t v4_if = 0, v8_if = 0, own_rn = 0;
+	uint8_t v8_dst_mac[6], v4_dst_mac[6];
+	int fd_v4 = -1, fd_v8 = -1;
 	int i, rc;
 
+	xlate8_table_init(&xtbl, 0);
 	if (nl8_open(&nl) < 0) {
 		fprintf(stderr, "xlate8d: failed to open ipv8 genetlink\n");
 		return 1;
@@ -137,6 +186,52 @@ int main(int argc, char **argv)
 				return 2;
 			}
 			nrules++;
+		} else if (strcmp(argv[i], "--handle") == 0 && i + 1 < argc) {
+			char copy[256], *c1, *c2, *c3, *save = NULL;
+			uint32_t cli_ip, h_ip, t_rn, t_la;
+
+			snprintf(copy, sizeof(copy), "%s", argv[++i]);
+			c1 = strtok_r(copy, ",", &save);
+			c2 = strtok_r(NULL, ",", &save);
+			c3 = strtok_r(NULL, ",", &save);
+			if (!c1 || !c2 || !c3 ||
+			    !ipv8_la_parse(c1, &cli_ip) ||
+			    !ipv8_la_parse(c2, &h_ip) ||
+			    !ipv8_addr_parse(c3, &t_rn, &t_la) ||
+			    !xlate8_bind_4to8(&xtbl, cli_ip, h_ip,
+					      t_rn, t_la)) {
+				fprintf(stderr, "xlate8d: bad handle\n");
+				nl8_close(&nl);
+				return 2;
+			}
+		} else if (strcmp(argv[i], "--bridge") == 0 && i + 1 < argc) {
+			char copy[256], *b1, *b2, *b3, *b4, *b5, *save = NULL;
+			char tmp[64];
+			uint32_t dummy;
+
+			snprintf(copy, sizeof(copy), "%s", argv[++i]);
+			b1 = strtok_r(copy, ",", &save);
+			b2 = strtok_r(NULL, ",", &save);
+			b3 = strtok_r(NULL, ",", &save);
+			b4 = strtok_r(NULL, ",", &save);
+			b5 = strtok_r(NULL, ",", &save);
+			if (!b1 || !b2 || !b3 || !b4 || !b5) {
+				usage();
+				nl8_close(&nl);
+				return 2;
+			}
+			v4_if = if_nametoindex(b1);
+			v8_if = if_nametoindex(b2);
+			snprintf(tmp, sizeof(tmp), "%s-0.0.0.0", b3);
+			if (!v4_if || !v8_if ||
+			    !ipv8_addr_parse(tmp, &own_rn, &dummy) ||
+			    !parse_mac(b4, v8_dst_mac) ||
+			    !parse_mac(b5, v4_dst_mac)) {
+				fprintf(stderr, "xlate8d: bad bridge spec\n");
+				nl8_close(&nl);
+				return 2;
+			}
+			bridge_on = true;
 		} else if (strcmp(argv[i], "--max-events") == 0 && i + 1 < argc) {
 			max_events = strtol(argv[++i], NULL, 10);
 		} else {
@@ -146,10 +241,28 @@ int main(int argc, char **argv)
 		}
 	}
 
+	if (bridge_on) {
+		fd_v4 = open_pkt_sock(v4_if, ETH_P_IP);
+		fd_v8 = open_pkt_sock(v8_if, ETH_P_IPV8);
+		if (fd_v4 < 0 || fd_v8 < 0) {
+			perror("xlate8d: packet socket");
+			if (fd_v4 >= 0)
+				close(fd_v4);
+			if (fd_v8 >= 0)
+				close(fd_v8);
+			nl8_close(&nl);
+			return 1;
+		}
+	}
+
 	rc = nl8_subscribe_events(&nl);
 	if (rc < 0) {
 		fprintf(stderr, "xlate8d: subscribe events failed: %s\n",
 			strerror(-rc));
+		if (fd_v4 >= 0)
+			close(fd_v4);
+		if (fd_v8 >= 0)
+			close(fd_v8);
 		nl8_close(&nl);
 		return 1;
 	}
@@ -157,36 +270,122 @@ int main(int argc, char **argv)
 	signal(SIGINT, on_sig);
 	signal(SIGTERM, on_sig);
 	setvbuf(stdout, NULL, _IOLBF, 0);
-	printf("xlate8d: ready (rules=%zu)\n", nrules);
+	printf("xlate8d: ready (rules=%zu bridge=%d)\n",
+	       nrules, bridge_on ? 1 : 0);
 
 	while (!g_stop && (max_events < 0 || handled < max_events)) {
-		struct nl8_rn_miss_event ev;
-		const struct xlate8_rule *r;
-		char dst_buf[IPV8_ADDR_STR_MAX];
+		struct pollfd pfds[3];
+		nfds_t nfds = 1;
+		int prc;
 
-		rc = nl8_recv_rn_miss(&nl, &ev, 500);
-		if (rc == -ETIMEDOUT)
-			continue;
-		if (rc < 0)
-			break;
-
-		ipv8_addr_format(dst_buf, sizeof(dst_buf),
-				 ev.dst_rn, ev.dst_la);
-		r = match_rule(rules, nrules, ev.dst_rn, ev.dst_la);
-		if (!r) {
-			printf("xlate8d: rn_miss %s (no rule)\n", dst_buf);
-			handled++;
-			continue;
+		pfds[0].fd = nl.fd;
+		pfds[0].events = POLLIN;
+		pfds[0].revents = 0;
+		if (bridge_on) {
+			pfds[1].fd = fd_v4;
+			pfds[1].events = POLLIN;
+			pfds[1].revents = 0;
+			pfds[2].fd = fd_v8;
+			pfds[2].events = POLLIN;
+			pfds[2].revents = 0;
+			nfds = 3;
 		}
 
-		rc = nl8_route_add(&nl, r->pfx.rn, r->pfx.rn_mask,
-				   r->pfx.la, r->pfx.prefix_len, r->ifindex,
-				   r->fwd_mode, r->gw_la, r->tunnel_v4, 0);
-		printf("xlate8d: rn_miss %s -> installed route (rc=%d)\n",
-		       dst_buf, rc);
-		handled++;
+		prc = poll(pfds, nfds, 500);
+		if (prc == 0)
+			continue;
+		if (prc < 0) {
+			if (errno == EINTR)
+				continue;
+			break;
+		}
+
+		if (pfds[0].revents & POLLIN) {
+			struct nl8_rn_miss_event ev;
+			const struct xlate8_rule *r;
+			char dst_buf[IPV8_ADDR_STR_MAX];
+
+			if (nl8_recv_rn_miss(&nl, &ev, 0) == 0) {
+				ipv8_addr_format(dst_buf, sizeof(dst_buf),
+						 ev.dst_rn, ev.dst_la);
+				r = match_rule(rules, nrules,
+					       ev.dst_rn, ev.dst_la);
+				if (!r) {
+					printf("xlate8d: rn_miss %s (no rule)\n",
+					       dst_buf);
+				} else {
+					rc = nl8_route_add(&nl, r->pfx.rn,
+							   r->pfx.rn_mask,
+							   r->pfx.la,
+							   r->pfx.prefix_len,
+							   r->ifindex,
+							   r->fwd_mode,
+							   r->gw_la,
+							   r->tunnel_v4, 0);
+					printf("xlate8d: rn_miss %s -> installed route (rc=%d)\n",
+					       dst_buf, rc);
+				}
+				handled++;
+			}
+		}
+
+		if (bridge_on && (pfds[1].revents & POLLIN)) {
+			uint8_t rx[2048], tx[2064];
+			struct sockaddr_ll from, to;
+			socklen_t flen = sizeof(from);
+			ssize_t n = recvfrom(fd_v4, rx, sizeof(rx), 0,
+					     (struct sockaddr *)&from, &flen);
+			size_t tlen = 0;
+
+			if (n > 0 && from.sll_pkttype != PACKET_OUTGOING &&
+			    xlate8_rewrite_4to8(&xtbl, own_rn, rx, (size_t)n,
+						tx, sizeof(tx), &tlen) == 0) {
+				memset(&to, 0, sizeof(to));
+				to.sll_family = AF_PACKET;
+				to.sll_protocol = htons(ETH_P_IPV8);
+				to.sll_ifindex = (int)v8_if;
+				to.sll_halen = 6;
+				memcpy(to.sll_addr, v8_dst_mac, 6);
+				(void)sendto(fd_v8, tx, tlen, 0,
+					     (struct sockaddr *)&to,
+					     sizeof(to));
+				printf("xlate8d: 4->8 translated %zu bytes\n",
+				       tlen);
+				handled++;
+			}
+		}
+
+		if (bridge_on && (pfds[2].revents & POLLIN)) {
+			uint8_t rx[2064], tx[2048];
+			struct sockaddr_ll from, to;
+			socklen_t flen = sizeof(from);
+			ssize_t n = recvfrom(fd_v8, rx, sizeof(rx), 0,
+					     (struct sockaddr *)&from, &flen);
+			size_t tlen = 0;
+
+			if (n > 0 && from.sll_pkttype != PACKET_OUTGOING &&
+			    xlate8_rewrite_8to4(&xtbl, false, rx, (size_t)n,
+						tx, sizeof(tx), &tlen) == 0) {
+				memset(&to, 0, sizeof(to));
+				to.sll_family = AF_PACKET;
+				to.sll_protocol = htons(ETH_P_IP);
+				to.sll_ifindex = (int)v4_if;
+				to.sll_halen = 6;
+				memcpy(to.sll_addr, v4_dst_mac, 6);
+				(void)sendto(fd_v4, tx, tlen, 0,
+					     (struct sockaddr *)&to,
+					     sizeof(to));
+				printf("xlate8d: 8->4 translated %zu bytes\n",
+				       tlen);
+				handled++;
+			}
+		}
 	}
 
+	if (fd_v4 >= 0)
+		close(fd_v4);
+	if (fd_v8 >= 0)
+		close(fd_v8);
 	nl8_close(&nl);
 	return 0;
 }

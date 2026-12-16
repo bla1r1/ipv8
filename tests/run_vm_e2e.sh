@@ -11,10 +11,11 @@ E2E="$ROOT/build/test_vm_e2e"
 DNS8D="$ROOT/build/dns8d"
 XLATE8D="$ROOT/build/xlate8d"
 BGP8D="$ROOT/build/bgp8d"
+DHCP8D="$ROOT/build/dhcp8d"
 VETH="/lib/modules/$KREL/kernel/drivers/net/veth.ko.zst"
 VETH_DIR="/lib/modules/$KREL/kernel/drivers/net/veth"
 
-for f in "$KERNEL" "$KO" "$CTL" "$E2E" "$DNS8D" "$XLATE8D" "$BGP8D"; do
+for f in "$KERNEL" "$KO" "$CTL" "$E2E" "$DNS8D" "$XLATE8D" "$BGP8D" "$DHCP8D"; do
   if [[ ! -f "$f" ]]; then
     echo "missing required file: $f" >&2
     exit 1
@@ -67,6 +68,7 @@ copy_libs "$E2E"
 copy_libs "$DNS8D"
 copy_libs "$XLATE8D"
 copy_libs "$BGP8D"
+copy_libs "$DHCP8D"
 copy_libs "$INITRD_DIR/bin/busybox" || true
 
 cp "$KO" "$INITRD_DIR/ipv8.ko"
@@ -75,6 +77,7 @@ cp "$E2E" "$INITRD_DIR/bin/test_vm_e2e"
 cp "$DNS8D" "$INITRD_DIR/bin/dns8d"
 cp "$XLATE8D" "$INITRD_DIR/bin/xlate8d"
 cp "$BGP8D" "$INITRD_DIR/bin/bgp8d"
+cp "$DHCP8D" "$INITRD_DIR/bin/dhcp8d"
 if [[ "$VETH_SRC" == *.zst ]]; then
   zstd -dc "$VETH_SRC" > "$INITRD_DIR/lib/modules/veth.ko"
 else
@@ -445,6 +448,44 @@ sleep 1
 /sbin/ip netns exec clientA test_vm_e2e dns8-query 127.0.0.1 5353 pub.inet 8.8.8.8 || fail "dns8d rn0"
 /sbin/ip netns exec clientA test_vm_e2e dns8-query 127.0.0.1 5353 remote.zone 198.18.0.1 || fail "dns8d handle"
 wait "$P_DNS" || fail "dns8d exit"
+
+echo "=== RFC 4271 binary BGP8 peering test (bgp8d --rfc4271) ==="
+/sbin/ip netns exec ipv8R2 bgp8d --rfc4271 --listen 192.168.20.2:1791 --asn 64513 --nh4 192.168.20.2 --dev r2C --export 64566-10.66.0.0/24 &
+P_RFC2=$!
+/sbin/ip netns exec ipv8R1 bgp8d --rfc4271 --connect 192.168.20.2:1791 --asn 64512 --nh4 192.168.10.1 --dev r1C --export 64555-10.55.0.0/24 || fail "bgp8d rfc4271 r1"
+wait "$P_RFC2" || fail "bgp8d rfc4271 r2"
+/sbin/ip netns exec ipv8R1 ipv8ctl route list | grep -q "64566-10.66.0.0/24.*via4 192.168.20.2" || fail "bgp8d rfc4271 r1 route"
+/sbin/ip netns exec ipv8R2 ipv8ctl route list | grep -q "64555-10.55.0.0/24.*via4 192.168.10.1" || fail "bgp8d rfc4271 r2 route"
+
+echo "=== Live 4-to-8 / 8-to-4 XLATE8 bridge test (IPv4-only client <-> xlate8d <-> ipv8.ko) ==="
+/sbin/ip netns add v4only || fail "netns v4only"
+/sbin/ip netns add xlGw || fail "netns xlGw"
+/sbin/ip link add v4e0 address 02:dd:00:00:00:01 type veth peer name xlV4 address 02:dd:00:00:00:02 || fail "v4e0 pair"
+/sbin/ip link add xlV8 address 02:dd:00:00:00:03 type veth peer name cAx address 02:dd:00:00:00:04 || fail "xlV8 pair"
+/sbin/ip link set v4e0 netns v4only && /sbin/ip link set xlV4 netns xlGw || fail "move v4e0-xlV4"
+/sbin/ip link set xlV8 netns xlGw && /sbin/ip link set cAx netns clientA || fail "move xlV8-cAx"
+/sbin/ip netns exec v4only /sbin/ip link set lo up
+/sbin/ip netns exec v4only /sbin/ip link set v4e0 up
+/sbin/ip netns exec v4only /sbin/ip addr replace 10.0.0.10/24 dev v4e0
+/sbin/ip netns exec v4only /sbin/ip route replace 198.18.0.0/15 via 10.0.0.254 dev v4e0
+/sbin/ip netns exec v4only /sbin/ip neigh replace 10.0.0.254 lladdr 02:dd:00:00:00:02 dev v4e0
+/sbin/ip netns exec xlGw /sbin/ip link set lo up
+/sbin/ip netns exec xlGw /sbin/ip link set xlV4 up
+/sbin/ip netns exec xlGw /sbin/ip addr replace 10.0.0.254/24 dev xlV4
+/sbin/ip netns exec xlGw /sbin/ip link set xlV8 up
+/sbin/ip netns exec clientA /sbin/ip link set cAx up
+/sbin/ip netns exec clientA ipv8ctl neigh add 64590-10.0.0.10 lladdr 02:dd:00:00:00:03 dev cAx || fail "cAx neigh"
+/sbin/ip netns exec clientA ipv8ctl route add 64590-10.0.0.10/32 dev cAx mode native || fail "cAx route"
+/sbin/ip netns exec clientA test_vm_e2e server 64512 10.0.0.1 7010 64590 10.0.0.10 &
+P_XSRV=$!
+/sbin/ip netns exec xlGw xlate8d --handle 10.0.0.10,198.18.0.1,64512-10.0.0.1 --bridge xlV4,xlV8,64590,02:dd:00:00:00:04,02:dd:00:00:00:01 --max-events 2 &
+P_XBR=$!
+sleep 1
+/sbin/ip netns exec v4only test_vm_e2e v4-udp-echo 198.18.0.1 7010 || fail "v4-udp-echo via xlate8d"
+wait "$P_XSRV" || fail "xlate8d v8 server"
+wait "$P_XBR" || fail "xlate8d bridge"
+/sbin/ip netns del v4only
+/sbin/ip netns del xlGw
 
 for ns in clientA clientA2 ipv8R1 coreV4 ipv8R2 clientB; do
   /sbin/ip netns del "$ns" || fail "netns del $ns"

@@ -53,9 +53,10 @@ Out-of-tree Linux kernel module implementing Internet Protocol Version 8 (IPv8) 
 - `userspace/` — Userspace control-plane daemons integrating with `ipv8.ko`:
   - `nl8.c` / `nl8.h` — Generic Netlink client helper (`ipv8` family, `events` multicast subscription, `IPV8_CMD_RN_MISS` receiver, route/border programming)
   - `dns8d.c` / `dns8_core.{c,h}` — DNS8 Handle Resolver daemon (§8.2): UDP DNS `A` server returning real LAs for own-RN and RN 0, sticky `198.18.0.0/15` handles for cross-RN names, and `REFUSED` for unauthorized scoped `222.x` RNs
-  - `xlate8d.c` / `xlate8_core.{c,h}` — XLATE8 border & RN-miss upcall daemon (§7.4, §8.2): subscribes to `IPV8_CMD_RN_MISS`, installs resolved routes into `ipv8.ko`, manages `outside` border flags, and provides 4-to-8 / 8-to-4 translation logic
-  - `bgp8d.c` / `bgp8_core.{c,h}` — BGP8 route control daemon (§8.6): exchanges `<RN>-<LA>` reachability over TCP (VPNv4 `<RN>:65535` default, native MP-BGP, `asn-ibgp-path` large community) and installs best paths into `ipv8.ko`
-- `tests/` — Userspace unit tests (`test_ipv8_core.c` 133 checks, `test_userspace.c` 50 checks), in-VM packet & socket tests (`test_vm_packets.c`), in-VM E2E suite (`test_vm_e2e.c`), and QEMU/KVM harnesses (`run_vm_test.sh`, `run_vm_e2e.sh`)
+  - `xlate8d.c` / `xlate8_core.{c,h}` — XLATE8 border, RN-miss upcall & packet translation daemon (§7.4, §8.2): subscribes to `IPV8_CMD_RN_MISS`, installs resolved routes into `ipv8.ko`, manages `outside` border flags, and performs live `4-to-8` / `8-to-4` packet rewriting (`--bridge`) with IPv4 + 20-byte IPv8 L4 checksum recomputation
+  - `bgp8d.c` / `bgp8_core.{c,h}` — BGP8/BGP8x route control daemon (§8.6): exchanges `<RN>-<LA>` reachability over TCP (compact or `--rfc4271` binary `OPEN`/`UPDATE`/`KEEPALIVE` with MP-BGP, RFC 8092 `LARGE_COMMUNITIES`, and BGP8x Cost Factor) and installs best paths into `ipv8.ko`
+  - `dhcp8d.c` / `dhcp8_core.{c,h}` — DHCP8 lease & Route Number assignment daemon: serves RFC 2131 leases carrying LA, gateway, DNS8, and Option 224 (`RN`)
+- `tests/` — Userspace unit tests (`test_ipv8_core.c` 133 checks, `test_userspace.c` 61 checks), in-VM packet & socket tests (`test_vm_packets.c`), in-VM E2E suite (`test_vm_e2e.c`), and QEMU/KVM harnesses (`run_vm_test.sh`, `run_vm_e2e.sh`)
 
 ## Kernel Compatibility
 The module builds and passes tests across **Linux 5.15 through 7.x** (verified in QEMU/KVM on both **Linux 6.12.6** with `KASAN`/`lockdep`/`kmemleak` and **Linux 7.3.8**). Version differences are isolated in `kernel/ipv8_compat.h`:
@@ -94,7 +95,7 @@ make vm-test
 #   - PMTUD DF=1 (ICMP_FRAG_NEEDED with 12B shim deduction)
 #   - confirmed IPv4-only neighbor fallback (§7.4)
 #   - 6-node no-NAT topology (2 overlapping-LA clients <-> ipv8R1 <-> coreV4 <-> ipv8R2 <-> clientB, UDP + 64KB TCP stream + border outside guard)
-#   - Userspace daemons E2E (bgp8d peer route exchange, xlate8d IPV8_CMD_RN_MISS upcall install, dns8d UDP handle resolution)
+#   - Userspace daemons E2E (bgp8d compact + --rfc4271, xlate8d IPV8_CMD_RN_MISS upcall, dns8d UDP handles, live 4-to-8/8-to-4 xlate8d bridge)
 make vm-e2e
 
 # Custom / debug kernel (e.g. KASAN + lockdep + kmemleak):
@@ -108,5 +109,5 @@ make module-clean   # kernel build artifacts
 The VM targets never touch the host kernel: `insmod`/`rmmod` only run inside the throwaway QEMU guest.
 
 ## Scope Notes
-- This repository covers both the **Linux kernel dataplane** (`ipv8.ko`: L4 `AF_INET8` sockets, `ARP8`, `ICMPv8`/PMTUD, fragmentation/reassembly, Netfilter hooks, Generic Netlink) and **reference userspace control-plane daemons** (`ipv8ctl`, `dns8d`, `xlate8d`, `bgp8d`).
-- Full carrier L3VPN/FRR integration and companion-draft extensions (`OSPF8`/`IS-IS8`/`BGP8x` Cost Factor trust extensions) remain outside the standalone reference daemons.
+- This repository covers the full **Linux kernel dataplane** (`ipv8.ko`: L4 `AF_INET8` sockets, `ARP8`, `ICMPv8`/PMTUD, fragmentation/reassembly, Netfilter hooks, Generic Netlink) and **userspace control/translation daemons** (`ipv8ctl`, `dns8d`, `xlate8d`, `bgp8d`, `dhcp8d`).
+- Production multi-vendor router integrations (e.g., FRR/BIRD plugins for `OSPF8`/`IS-IS8` interior flooding) are outside this standalone reference repository.

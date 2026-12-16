@@ -27,7 +27,8 @@ static void usage(void)
 	fprintf(stderr,
 		"usage: bgp8d (--listen <ip>:<port> | --connect <ip>:<port>) "
 		"--asn <asn> --nh4 <ip> --dev <ifname> "
-		"[--export <RN-LA/len>]... [--mode native|vpnv4|large-comm]\n");
+		"[--export <RN-LA/len>]... [--mode native|vpnv4|large-comm] "
+		"[--rfc4271]\n");
 }
 
 static bool parse_host_port(const char *s, char *ip, size_t cap, uint16_t *port)
@@ -99,6 +100,7 @@ int main(int argc, char **argv)
 	const char *listen_arg = NULL, *connect_arg = NULL, *dev_name = NULL;
 	uint32_t asn = 64500, nh4 = 0;
 	enum bgp8_encap_mode mode = BGP8_MODE_VPNV4;
+	bool rfc4271 = false;
 	struct bgp8_route exports[MAX_EXPORTS];
 	size_t nexp = 0, i;
 	struct bgp8_rib rib;
@@ -157,6 +159,8 @@ int main(int argc, char **argv)
 				usage();
 				return 2;
 			}
+		} else if (strcmp(argv[argi], "--rfc4271") == 0) {
+			rfc4271 = true;
 		} else {
 			usage();
 			return 2;
@@ -197,6 +201,97 @@ int main(int argc, char **argv)
 	}
 
 	setvbuf(stdout, NULL, _IOLBF, 0);
+	if (rfc4271) {
+		uint8_t tx[512], rxbuf[2048];
+		size_t tlen, off = 0, used = 0;
+
+		tlen = bgp8_rfc_encode_open(tx, sizeof(tx), (uint16_t)asn,
+					    nh4, true, true);
+		if (tlen > 0)
+			(void)send(peer_fd, tx, tlen, 0);
+		for (i = 0; i < nexp; i++) {
+			exports[i].mode = mode;
+			exports[i].next_hop_v4 = nh4;
+			exports[i].asn = asn;
+			tlen = bgp8_rfc_encode_update(tx, sizeof(tx),
+						      &exports[i]);
+			if (tlen > 0)
+				(void)send(peer_fd, tx, tlen, 0);
+		}
+		tlen = bgp8_rfc_encode_keepalive(tx, sizeof(tx));
+		if (tlen > 0)
+			(void)send(peer_fd, tx, tlen, 0);
+		shutdown(peer_fd, SHUT_WR);
+
+		for (;;) {
+			ssize_t r = recv(peer_fd, rxbuf + used,
+					 sizeof(rxbuf) - used, 0);
+			if (r <= 0)
+				break;
+			used += (size_t)r;
+			while (used - off >= BGP8_RFC_HDR_LEN) {
+				uint16_t mlen = (uint16_t)(((uint16_t)rxbuf[off + 16] << 8) |
+							   rxbuf[off + 17]);
+				uint8_t mtype = rxbuf[off + 18];
+
+				if (mlen < BGP8_RFC_HDR_LEN ||
+				    off + mlen > used)
+					break;
+				if (mtype == BGP8_RFC_OPEN) {
+					uint16_t pasn = 0;
+					bool mp = false, b8x = false;
+
+					if (bgp8_rfc_decode_open(rxbuf + off,
+								 mlen, &pasn,
+								 NULL, &mp,
+								 &b8x)) {
+						printf("bgp8d: rfc4271 OPEN asn=%u mp=%d bgp8x=%d\n",
+						       pasn, mp ? 1 : 0,
+						       b8x ? 1 : 0);
+					}
+				} else if (mtype == BGP8_RFC_UPDATE) {
+					struct bgp8_route msg;
+
+					if (bgp8_rfc_decode_update(rxbuf + off,
+								   mlen, &msg)) {
+						char pfx_buf[IPV8_ADDR_STR_MAX];
+						int rc;
+
+						bgp8_rib_apply(&rib, &msg);
+						ipv8_route_prefix_format(pfx_buf,
+									 sizeof(pfx_buf),
+									 msg.pfx.rn,
+									 msg.pfx.rn_mask,
+									 msg.pfx.la,
+									 msg.pfx.prefix_len);
+						rc = nl8_route_add(&nl,
+								   msg.pfx.rn,
+								   msg.pfx.rn_mask,
+								   msg.pfx.la,
+								   msg.pfx.prefix_len,
+								   ifindex,
+								   IPV8_FWD_NATIVE,
+								   0,
+								   msg.next_hop_v4,
+								   0);
+						printf("bgp8d: rfc4271 install %s via4=0x%08x (rc=%d)\n",
+						       pfx_buf, msg.next_hop_v4,
+						       rc);
+					}
+				}
+				off += mlen;
+			}
+			if (off > 0) {
+				memmove(rxbuf, rxbuf + off, used - off);
+				used -= off;
+				off = 0;
+			}
+		}
+		close(peer_fd);
+		nl8_close(&nl);
+		return 0;
+	}
+
 	for (i = 0; i < nexp; i++) {
 		char msg[512];
 		size_t mlen;

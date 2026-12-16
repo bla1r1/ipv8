@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 /* Unit & integration tests for IPv8 userspace daemons (dns8d, xlate8d, bgp8d). */
 #include "bgp8_core.h"
+#include "dhcp8_core.h"
 #include "dns8_core.h"
 #include "xlate8_core.h"
 
@@ -184,6 +185,53 @@ static void test_xlate8(void)
 	      "outside allows RN 0 egress");
 	CHECK(out_ip == 0x08080808u && out_src == 0xCB007101u,
 	      "RN 0 egress sets dst LA and SNAT src");
+
+	/* Full IPv4 -> IPv8 -> IPv4 wire packet rewrite with L4 checksums */
+	{
+		uint8_t ip4[32], v8[64], back[64];
+		size_t v8_len = 0, back_len = 0;
+
+		memset(ip4, 0, sizeof(ip4));
+		ip4[0] = 0x45; /* v4, ihl=5 */
+		ip4[3] = 32;   /* tot_len=32 (20 IPv4 + 8 UDP + 4 data) */
+		ip4[8] = 64;   /* TTL */
+		ip4[9] = 17;   /* UDP */
+		/* src 10.0.0.1 -> dst 198.18.0.5 */
+		ip4[12] = 10; ip4[13] = 0; ip4[14] = 0; ip4[15] = 1;
+		ip4[16] = 198; ip4[17] = 18; ip4[18] = 0; ip4[19] = 5;
+		/* UDP sport=1234, dport=7000, len=12, data="test" */
+		ip4[20] = 0x04; ip4[21] = 0xD2;
+		ip4[22] = 0x1B; ip4[23] = 0x58;
+		ip4[24] = 0x00; ip4[25] = 12;
+		memcpy(ip4 + 28, "test", 4);
+
+		CHECK(xlate8_rewrite_4to8(&tbl, 64512u, ip4, sizeof(ip4),
+					  v8, sizeof(v8), &v8_len) == 0,
+		      "rewrite 4-to-8 succeeds");
+		CHECK(v8_len == 44u && (v8[0] >> 4) == 8u,
+		      "4-to-8 adds 12-byte shim");
+		CHECK(v8[28] == 10 && v8[29] == 0 && v8[30] == 0 && v8[31] == 2,
+		      "4-to-8 rewrites dst LA to 10.0.0.2");
+
+		/* Swap src/dst in v8 to simulate reply from 64513-10.0.0.2 -> 64512-10.0.0.1 */
+		{
+			uint8_t tmp[4];
+
+			memcpy(tmp, v8 + 4, 4);
+			memcpy(v8 + 4, v8 + 8, 4);
+			memcpy(v8 + 8, tmp, 4);
+			memcpy(tmp, v8 + 24, 4);
+			memcpy(v8 + 24, v8 + 28, 4);
+			memcpy(v8 + 28, tmp, 4);
+		}
+		CHECK(xlate8_rewrite_8to4(&tbl, false, v8, v8_len,
+					  back, sizeof(back), &back_len) == 0,
+		      "rewrite 8-to-4 reply succeeds");
+		CHECK(back_len == 32u &&
+		      back[12] == 198 && back[13] == 18 &&
+		      back[14] == 0 && back[15] == 5,
+		      "8-to-4 restores handle 198.18.0.5 as src");
+	}
 }
 
 static void test_bgp8(void)
@@ -237,6 +285,60 @@ static void test_bgp8(void)
 	best = bgp8_rib_best(&rib, 64513u, 0xFFFFFFFFu, 0x0A020000u, 24);
 	CHECK(best != NULL && best->next_hop_v4 == 0xAC100201u,
 	      "RIB falls back to r1 after withdraw");
+
+	/* RFC 4271 / RFC 4760 / RFC 8092 binary wire framing */
+	{
+		uint8_t wire[256];
+		size_t wlen;
+		uint16_t pasn = 0;
+		uint32_t bid = 0;
+		bool mp = false, b8x = false;
+		struct bgp8_route dec;
+
+		wlen = bgp8_rfc_encode_open(wire, sizeof(wire), 64512u,
+					    0xC0A80A01u, true, true);
+		CHECK(wlen > BGP8_RFC_HDR_LEN, "encode RFC4271 OPEN");
+		CHECK(bgp8_rfc_decode_open(wire, wlen, &pasn, &bid, &mp, &b8x) &&
+		      pasn == 64512u && bid == 0xC0A80A01u && mp && b8x,
+		      "decode RFC4271 OPEN + MP-BGP + BGP8x");
+
+		r1.cost_factor = 42u;
+		wlen = bgp8_rfc_encode_update(wire, sizeof(wire), &r1);
+		CHECK(wlen > BGP8_RFC_HDR_LEN, "encode RFC4271 UPDATE");
+		CHECK(bgp8_rfc_decode_update(wire, wlen, &dec) &&
+		      dec.pfx.rn == 64513u && dec.pfx.la == 0x0A020000u &&
+		      dec.pfx.prefix_len == 24 && dec.cost_factor == 42u &&
+		      dec.next_hop_v4 == 0xAC100201u,
+		      "decode RFC4271 UPDATE + RFC8092 large comm + CF");
+	}
+}
+
+static void test_dhcp8(void)
+{
+	struct dhcp8_pool pool;
+	uint8_t req[300], rsp[300];
+	uint8_t mac[6] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 };
+	size_t rlen;
+
+	dhcp8_pool_init(&pool, 64512u, 0x0A00000Au, 0x0A000064u,
+			0x0A0000FEu, 0x0A0000FDu, 3600u);
+	memset(req, 0, sizeof(req));
+	req[0] = 1;
+	req[1] = 1;
+	req[2] = 6;
+	memcpy(req + 28, mac, 6);
+	req[236] = 0x63; req[237] = 0x82; req[238] = 0x53; req[239] = 0x63;
+	req[240] = 53; req[241] = 1; req[242] = DHCP8_DISCOVER;
+	req[243] = 0xFF;
+
+	rlen = dhcp8_handle_packet(&pool, req, 244, rsp, sizeof(rsp), 100);
+	CHECK(rlen > 240 && rsp[0] == 2 && rsp[16] == 10 && rsp[19] == 10,
+	      "DHCP8 DISCOVER -> OFFER 10.0.0.10");
+
+	req[242] = DHCP8_REQUEST;
+	rlen = dhcp8_handle_packet(&pool, req, 244, rsp, sizeof(rsp), 101);
+	CHECK(rlen > 240 && rsp[16] == 10 && rsp[19] == 10,
+	      "DHCP8 REQUEST -> sticky ACK 10.0.0.10");
 }
 
 int main(void)
@@ -244,6 +346,7 @@ int main(void)
 	test_dns8();
 	test_xlate8();
 	test_bgp8();
+	test_dhcp8();
 	printf("test_userspace: %d checks, %d failures\n", g_checks, g_fails);
 	return g_fails == 0 ? 0 : 1;
 }
