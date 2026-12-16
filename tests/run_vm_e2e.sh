@@ -121,13 +121,16 @@ sleep 1
 echo "=== Verifying IPv4 plumbing (hostA -> 192.168.2.1 via router4) ==="
 /sbin/ip netns exec hostA /bin/ping -c 3 -W 2 192.168.2.1 || fail "ipv4 ping"
 
-echo "=== Adding IPv8 tunnel routes (FIB is global, added once) ==="
-ipv8ctl route add 64513-10.0.0.2/32 via4 192.168.2.1 mode native || fail "route add hostB"
-ipv8ctl route add 64512-10.0.0.1/32 via4 192.168.1.1 mode native || fail "route add hostA"
-ROUTES="$(ipv8ctl route list)"
-echo "$ROUTES"
-echo "$ROUTES" | grep -q "64513-10.0.0.2/32" || fail "route list hostB"
-echo "$ROUTES" | grep -q "64512-10.0.0.1/32" || fail "route list hostA"
+echo "=== Adding per-netns IPv8 tunnel routes ==="
+/sbin/ip netns exec hostA ipv8ctl route add 64513-10.0.0.2/32 via4 192.168.2.1 mode native || fail "route add hostA"
+/sbin/ip netns exec hostB ipv8ctl route add 64512-10.0.0.1/32 via4 192.168.1.1 mode native || fail "route add hostB"
+ROUTES_A="$(/sbin/ip netns exec hostA ipv8ctl route list)"
+ROUTES_B="$(/sbin/ip netns exec hostB ipv8ctl route list)"
+echo "$ROUTES_A"
+echo "$ROUTES_A" | grep -q "64513-10.0.0.2/32" || fail "route list hostA"
+echo "$ROUTES_A" | grep -q "64512-10.0.0.1/32" && fail "netns leak in hostA"
+echo "$ROUTES_B" | grep -q "64512-10.0.0.1/32" || fail "route list hostB"
+echo "$ROUTES_B" | grep -q "64513-10.0.0.2/32" && fail "netns leak in hostB"
 
 echo "=== Running AF_INET8 echo test (hostB server, hostA client) ==="
 /sbin/ip netns exec hostB test_vm_e2e server 64513 10.0.0.2 7777 &
@@ -148,8 +151,8 @@ get_stat() {
 TTUN="$(get_stat tx_tun_pkts)"
 RTUN="$(get_stat rx_tun_pkts)"
 
-ipv8ctl route del 64512-10.0.0.1/32 || fail "route del hostA"
-ipv8ctl route del 64513-10.0.0.2/32 || fail "route del hostB"
+/sbin/ip netns exec hostA ipv8ctl route del 64513-10.0.0.2/32 || fail "route del hostA"
+/sbin/ip netns exec hostB ipv8ctl route del 64512-10.0.0.1/32 || fail "route del hostB"
 
 echo "=== Native veth test (no IPv4, no tunnel) ==="
 /sbin/ip netns add natA || fail "netns natA"

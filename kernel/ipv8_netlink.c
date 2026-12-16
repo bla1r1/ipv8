@@ -6,6 +6,7 @@
 #include <linux/if_ether.h>
 #include <linux/uaccess.h>
 #include <net/genetlink.h>
+#include <net/sock.h>
 #include <uapi/linux/ipv8.h>
 #include "ipv8_internal.h"
 
@@ -62,8 +63,8 @@ static int ipv8_route_add(struct sk_buff *skb, struct genl_info *info)
 	if (!gw_la)
 		gw_la = src.la;
 
-	err = ipv8_fib_add(rn, la, (u8)prefix, (u8)mode, (int)oif, gw_la,
-			   tunnel_v4_dst);
+	err = ipv8_fib_add(genl_info_net(info), rn, la, (u8)prefix, (u8)mode,
+			   (int)oif, gw_la, tunnel_v4_dst);
 	return err ? err : 0;
 }
 
@@ -82,7 +83,7 @@ static int ipv8_route_del(struct sk_buff *skb, struct genl_info *info)
 			return -EINVAL;
 	}
 
-	return ipv8_fib_del(rn, la, (u8)prefix);
+	return ipv8_fib_del(genl_info_net(info), rn, la, (u8)prefix);
 }
 
 static int ipv8_stat_get(struct sk_buff *skb, struct genl_info *info)
@@ -135,7 +136,7 @@ static int ipv8_nl_route_list(struct sk_buff *skb, struct netlink_callback *cb)
 	unsigned int idx = cb->args[0];
 	void *hdr;
 
-	while (!ipv8_fib_get_at(idx, &rt)) {
+	while (!ipv8_fib_get_at(sock_net(cb->skb->sk), idx, &rt)) {
 		hdr = genlmsg_put(skb, NETLINK_CB(cb->skb).portid,
 				  cb->nlh->nlmsg_seq, &ipv8_genl_family,
 				  NLM_F_MULTI, IPV8_CMD_ROUTE_LIST);
@@ -182,7 +183,8 @@ static int ipv8_nl_neigh_add(struct sk_buff *skb, struct genl_info *info)
 	if (!ll || nla_len(ll) != ETH_ALEN)
 		return -EINVAL;
 
-	return ipv8_neigh_add(rn, la, (int)oif, flags, nla_data(ll));
+	return ipv8_neigh_add(genl_info_net(info), rn, la, (int)oif, flags,
+			      nla_data(ll));
 }
 
 static int ipv8_nl_neigh_del(struct sk_buff *skb, struct genl_info *info)
@@ -197,7 +199,7 @@ static int ipv8_nl_neigh_del(struct sk_buff *skb, struct genl_info *info)
 	if (info->attrs[IPV8_ATTR_IFINDEX])
 		oif = nla_get_u32(info->attrs[IPV8_ATTR_IFINDEX]);
 
-	return ipv8_neigh_del(rn, la, (int)oif);
+	return ipv8_neigh_del(genl_info_net(info), rn, la, (int)oif);
 }
 
 static int ipv8_nl_neigh_get(struct sk_buff *skb, struct genl_info *info)
@@ -216,7 +218,7 @@ static int ipv8_nl_neigh_get(struct sk_buff *skb, struct genl_info *info)
 	if (info->attrs[IPV8_ATTR_IFINDEX])
 		oif = nla_get_u32(info->attrs[IPV8_ATTR_IFINDEX]);
 
-	err = ipv8_neigh_get_one(rn, la, (int)oif, &neigh);
+	err = ipv8_neigh_get_one(genl_info_net(info), rn, la, (int)oif, &neigh);
 	if (err)
 		return err;
 
@@ -251,7 +253,7 @@ static int ipv8_nl_neigh_list(struct sk_buff *skb, struct netlink_callback *cb)
 	unsigned int idx = cb->args[0];
 	void *hdr;
 
-	while (!ipv8_neigh_get_at(idx, &neigh)) {
+	while (!ipv8_neigh_get_at(sock_net(cb->skb->sk), idx, &neigh)) {
 		hdr = genlmsg_put(skb, NETLINK_CB(cb->skb).portid,
 				  cb->nlh->nlmsg_seq, &ipv8_genl_family,
 				  NLM_F_MULTI, IPV8_CMD_NEIGH_LIST);
@@ -296,7 +298,8 @@ static int ipv8_nl_addr_add(struct sk_buff *skb, struct genl_info *info)
 	if (info->attrs[IPV8_ATTR_FLAGS])
 		flags = nla_get_u32(info->attrs[IPV8_ATTR_FLAGS]);
 
-	return ipv8_addr_add(rn, la, (u8)prefix, (int)ifindex, flags);
+	return ipv8_addr_add(genl_info_net(info), rn, la, (u8)prefix,
+			     (int)ifindex, flags);
 }
 
 static int ipv8_nl_addr_del(struct sk_buff *skb, struct genl_info *info)
@@ -316,7 +319,8 @@ static int ipv8_nl_addr_del(struct sk_buff *skb, struct genl_info *info)
 	if (info->attrs[IPV8_ATTR_IFINDEX])
 		ifindex = nla_get_u32(info->attrs[IPV8_ATTR_IFINDEX]);
 
-	return ipv8_addr_del(rn, la, (u8)prefix, (int)ifindex);
+	return ipv8_addr_del(genl_info_net(info), rn, la, (u8)prefix,
+			     (int)ifindex);
 }
 
 static int ipv8_nl_addr_list(struct sk_buff *skb, struct netlink_callback *cb)
@@ -325,7 +329,7 @@ static int ipv8_nl_addr_list(struct sk_buff *skb, struct netlink_callback *cb)
 	unsigned int idx = cb->args[0];
 	void *hdr;
 
-	while (!ipv8_addr_get_at(idx, &addr)) {
+	while (!ipv8_addr_get_at(sock_net(cb->skb->sk), idx, &addr)) {
 		hdr = genlmsg_put(skb, NETLINK_CB(cb->skb).portid,
 				  cb->nlh->nlmsg_seq, &ipv8_genl_family,
 				  NLM_F_MULTI, IPV8_CMD_ADDR_LIST);

@@ -29,14 +29,14 @@ static bool ipv8_la_match(__be32 a, __be32 b, u8 prefix_len)
 	return (a & ipv8_la_mask(prefix_len)) == (b & ipv8_la_mask(prefix_len));
 }
 
-int ipv8_fib_add(__be32 rn, __be32 la, u8 prefix_len, u8 fwd_mode,
-		 int oif, __be32 gw_la, __be32 tunnel_v4_dst)
+int ipv8_fib_add(const struct net *net, __be32 rn, __be32 la, u8 prefix_len,
+		 u8 fwd_mode, int oif, __be32 gw_la, __be32 tunnel_v4_dst)
 {
 	struct ipv8_route *rt, *cur;
 	unsigned long flags;
 	int err = 0;
 
-	if (prefix_len > IPV8_MAX_PREFIX_LEN)
+	if (!net || prefix_len > IPV8_MAX_PREFIX_LEN)
 		return -EINVAL;
 	if (fwd_mode != IPV8_FWD_NATIVE && fwd_mode != IPV8_FWD_VRF)
 		return -EINVAL;
@@ -45,6 +45,7 @@ int ipv8_fib_add(__be32 rn, __be32 la, u8 prefix_len, u8 fwd_mode,
 	if (!rt)
 		return -ENOMEM;
 
+	rt->net = net;
 	rt->rn = rn;
 	rt->la = la;
 	rt->prefix_len = prefix_len;
@@ -55,8 +56,8 @@ int ipv8_fib_add(__be32 rn, __be32 la, u8 prefix_len, u8 fwd_mode,
 
 	spin_lock_irqsave(&ipv8_fib_lock, flags);
 	list_for_each_entry(cur, &ipv8_fib, list) {
-		if (cur->rn == rn && cur->la == la &&
-		    cur->prefix_len == prefix_len) {
+		if (net_eq(cur->net, net) && cur->rn == rn &&
+		    cur->la == la && cur->prefix_len == prefix_len) {
 			err = -EEXIST;
 			break;
 		}
@@ -73,7 +74,7 @@ int ipv8_fib_add(__be32 rn, __be32 la, u8 prefix_len, u8 fwd_mode,
 	return err;
 }
 
-int ipv8_fib_del(__be32 rn, __be32 la, u8 prefix_len)
+int ipv8_fib_del(const struct net *net, __be32 rn, __be32 la, u8 prefix_len)
 {
 	struct ipv8_route *rt;
 	unsigned long flags;
@@ -81,7 +82,8 @@ int ipv8_fib_del(__be32 rn, __be32 la, u8 prefix_len)
 
 	spin_lock_irqsave(&ipv8_fib_lock, flags);
 	list_for_each_entry(rt, &ipv8_fib, list) {
-		if (rt->rn == rn && rt->la == la && rt->prefix_len == prefix_len) {
+		if (net_eq(rt->net, net) && rt->rn == rn &&
+		    rt->la == la && rt->prefix_len == prefix_len) {
 			list_del_rcu(&rt->list);
 			ipv8_fib_routes--;
 			kfree_rcu(rt, rcu);
@@ -94,30 +96,33 @@ int ipv8_fib_del(__be32 rn, __be32 la, u8 prefix_len)
 	return err;
 }
 
-struct ipv8_route *ipv8_fib_lookup(__be32 rn, __be32 la)
+/* Caller must hold rcu_read_lock(). */
+struct ipv8_route *ipv8_fib_lookup(const struct net *net, __be32 rn, __be32 la)
 {
 	struct ipv8_route *rt, *best = NULL;
 
-	rcu_read_lock();
 	list_for_each_entry_rcu(rt, &ipv8_fib, list) {
-		if (rt->rn != rn)
+		if (!net_eq(rt->net, net) || rt->rn != rn)
 			continue;
 		if (!ipv8_la_match(rt->la, la, rt->prefix_len))
 			continue;
 		if (!best || rt->prefix_len > best->prefix_len)
 			best = rt;
 	}
-	rcu_read_unlock();
 
 	return best;
 }
 
-unsigned int ipv8_fib_count(void)
+unsigned int ipv8_fib_count(const struct net *net)
 {
-	unsigned int n;
+	struct ipv8_route *rt;
+	unsigned int n = 0;
 
 	rcu_read_lock();
-	n = READ_ONCE(ipv8_fib_routes);
+	list_for_each_entry_rcu(rt, &ipv8_fib, list) {
+		if (net_eq(rt->net, net))
+			n++;
+	}
 	rcu_read_unlock();
 
 	return n;
@@ -127,17 +132,17 @@ unsigned int ipv8_fib_count(void)
  * True when some FIB route tunnels towards @peer_v4.  Used by the decapsulation
  * path to reject 8-in-4 packets from IPv4 sources this host never peers with.
  */
-bool ipv8_fib_has_tunnel_peer(__be32 peer_v4)
+bool ipv8_fib_has_tunnel_peer(const struct net *net, __be32 peer_v4)
 {
 	struct ipv8_route *rt;
 	bool found = false;
 
-	if (!peer_v4)
+	if (!net || !peer_v4)
 		return false;
 
 	rcu_read_lock();
 	list_for_each_entry_rcu(rt, &ipv8_fib, list) {
-		if (rt->tunnel_v4_dst == peer_v4) {
+		if (net_eq(rt->net, net) && rt->tunnel_v4_dst == peer_v4) {
 			found = true;
 			break;
 		}
@@ -147,17 +152,20 @@ bool ipv8_fib_has_tunnel_peer(__be32 peer_v4)
 	return found;
 }
 
-int ipv8_fib_get_at(unsigned int index, struct ipv8_route *out)
+int ipv8_fib_get_at(const struct net *net, unsigned int index,
+		    struct ipv8_route *out)
 {
 	struct ipv8_route *rt;
 	unsigned int i = 0;
 	int err = -ENOENT;
 
-	if (!out)
+	if (!net || !out)
 		return -EINVAL;
 
 	rcu_read_lock();
 	list_for_each_entry_rcu(rt, &ipv8_fib, list) {
+		if (!net_eq(rt->net, net))
+			continue;
 		if (i == index) {
 			*out = *rt;
 			err = 0;
@@ -168,6 +176,30 @@ int ipv8_fib_get_at(unsigned int index, struct ipv8_route *out)
 	rcu_read_unlock();
 
 	return err;
+}
+
+void ipv8_fib_flush_net(const struct net *net)
+{
+	struct ipv8_route *rt, *tmp;
+	unsigned long flags;
+	bool removed = false;
+
+	if (!net)
+		return;
+
+	spin_lock_irqsave(&ipv8_fib_lock, flags);
+	list_for_each_entry_safe(rt, tmp, &ipv8_fib, list) {
+		if (!net_eq(rt->net, net))
+			continue;
+		list_del_rcu(&rt->list);
+		ipv8_fib_routes--;
+		kfree_rcu(rt, rcu);
+		removed = true;
+	}
+	spin_unlock_irqrestore(&ipv8_fib_lock, flags);
+
+	if (removed)
+		rcu_barrier();
 }
 
 void ipv8_fib_flush(void)

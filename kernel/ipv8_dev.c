@@ -12,6 +12,7 @@
 
 struct ipv8_net {
 	struct net_device *dev;
+	struct ipv8_stats stats;
 };
 
 static unsigned int ipv8_net_id;
@@ -46,7 +47,7 @@ int ipv8_dev_xmit_oif(struct net *net, struct sk_buff *skb, int oif,
 		return -EMSGSIZE;
 	}
 	if (out->addr_len == ETH_ALEN &&
-	    !ipv8_neigh_get_one(daddr_rn, daddr_la, oif, &neigh)) {
+	    !ipv8_neigh_get_one(net, daddr_rn, daddr_la, oif, &neigh)) {
 		lladdr = neigh.lladdr;
 		has_ll = true;
 	}
@@ -92,7 +93,7 @@ static netdev_tx_t ipv8_xmit(struct sk_buff *skb, struct net_device *dev)
 		goto drop;
 
 	rcu_read_lock();
-	rt = ipv8_fib_lookup(iph->daddr_rn, iph->daddr_la);
+	rt = ipv8_fib_lookup(dev_net(dev), iph->daddr_rn, iph->daddr_la);
 	if (!rt) {
 		rcu_read_unlock();
 		goto drop;
@@ -183,6 +184,13 @@ struct net_device *ipv8_dev_get(struct net *net)
 	return ((struct ipv8_net *)net_generic(net, ipv8_net_id))->dev;
 }
 
+struct ipv8_stats *ipv8_net_stats(const struct net *net)
+{
+	if (!net)
+		return &ipv8_stats;
+	return &((struct ipv8_net *)net_generic(net, ipv8_net_id))->stats;
+}
+
 static int __net_init ipv8_dev_net_init(struct net *net)
 {
 	struct ipv8_net *in = net_generic(net, ipv8_net_id);
@@ -214,6 +222,9 @@ static void __net_exit ipv8_dev_net_exit(struct net *net)
 		free_netdev(in->dev);
 		in->dev = NULL;
 	}
+	ipv8_addr_flush_net(net);
+	ipv8_neigh_flush_net(net);
+	ipv8_fib_flush_net(net);
 }
 
 static struct pernet_operations ipv8_dev_net_ops = {

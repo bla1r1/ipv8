@@ -16,13 +16,14 @@ static unsigned int ipv8_addr_entries;
  * list and freed after a grace period, so readers never observe two entries for
  * one key and the entry count stays unchanged.
  */
-int ipv8_addr_add(__be32 rn, __be32 la, u8 prefix_len, int ifindex, u32 flags)
+int ipv8_addr_add(const struct net *net, __be32 rn, __be32 la, u8 prefix_len,
+		  int ifindex, u32 flags)
 {
 	struct ipv8_ifaddr *addr, *cur;
 	unsigned long lock_flags;
 	bool replaced = false;
 
-	if (prefix_len > IPV8_MAX_PREFIX_LEN)
+	if (!net || prefix_len > IPV8_MAX_PREFIX_LEN)
 		return -EINVAL;
 	if (ifindex < 0)
 		return -EINVAL;
@@ -31,6 +32,7 @@ int ipv8_addr_add(__be32 rn, __be32 la, u8 prefix_len, int ifindex, u32 flags)
 	if (!addr)
 		return -ENOMEM;
 
+	addr->net = net;
 	addr->rn = rn;
 	addr->la = la;
 	addr->prefix_len = prefix_len;
@@ -39,8 +41,9 @@ int ipv8_addr_add(__be32 rn, __be32 la, u8 prefix_len, int ifindex, u32 flags)
 
 	spin_lock_irqsave(&ipv8_addr_lock, lock_flags);
 	list_for_each_entry(cur, &ipv8_addr_tbl, list) {
-		if (cur->rn != rn || cur->la != la ||
-		    cur->prefix_len != prefix_len || cur->ifindex != ifindex)
+		if (!net_eq(cur->net, net) || cur->rn != rn ||
+		    cur->la != la || cur->prefix_len != prefix_len ||
+		    cur->ifindex != ifindex)
 			continue;
 		list_del_rcu(&cur->list);
 		kfree_rcu(cur, rcu);
@@ -55,16 +58,21 @@ int ipv8_addr_add(__be32 rn, __be32 la, u8 prefix_len, int ifindex, u32 flags)
 	return 0;
 }
 
-int ipv8_addr_del(__be32 rn, __be32 la, u8 prefix_len, int ifindex)
+int ipv8_addr_del(const struct net *net, __be32 rn, __be32 la, u8 prefix_len,
+		  int ifindex)
 {
 	struct ipv8_ifaddr *addr;
 	unsigned long lock_flags;
 	int err = -ENOENT;
 
+	if (!net)
+		return -EINVAL;
+
 	spin_lock_irqsave(&ipv8_addr_lock, lock_flags);
 	list_for_each_entry(addr, &ipv8_addr_tbl, list) {
-		if (addr->rn != rn || addr->la != la ||
-		    addr->prefix_len != prefix_len || addr->ifindex != ifindex)
+		if (!net_eq(addr->net, net) || addr->rn != rn ||
+		    addr->la != la || addr->prefix_len != prefix_len ||
+		    addr->ifindex != ifindex)
 			continue;
 		list_del_rcu(&addr->list);
 		ipv8_addr_entries--;
@@ -81,12 +89,16 @@ int ipv8_addr_del(__be32 rn, __be32 la, u8 prefix_len, int ifindex)
  * Lockless membership test.  The caller must hold an RCU read-side critical
  * section; nothing is copied out, so the answer is only valid for that section.
  */
-bool ipv8_addr_is_local(__be32 rn, __be32 la, int ifindex)
+bool ipv8_addr_is_local(const struct net *net, __be32 rn, __be32 la,
+			int ifindex)
 {
 	struct ipv8_ifaddr *addr;
 
+	if (!net)
+		return false;
+
 	list_for_each_entry_rcu(addr, &ipv8_addr_tbl, list) {
-		if (addr->rn != rn || addr->la != la)
+		if (!net_eq(addr->net, net) || addr->rn != rn || addr->la != la)
 			continue;
 		if (ifindex >= 0 && addr->ifindex != ifindex)
 			continue;
@@ -96,33 +108,38 @@ bool ipv8_addr_is_local(__be32 rn, __be32 la, int ifindex)
 	return false;
 }
 
-unsigned int ipv8_addr_count(void)
+unsigned int ipv8_addr_count(const struct net *net)
 {
-	unsigned int n;
+	struct ipv8_ifaddr *addr;
+	unsigned int n = 0;
+
+	if (!net)
+		return 0;
 
 	rcu_read_lock();
-	n = READ_ONCE(ipv8_addr_entries);
+	list_for_each_entry_rcu(addr, &ipv8_addr_tbl, list) {
+		if (net_eq(addr->net, net))
+			n++;
+	}
 	rcu_read_unlock();
 
 	return n;
 }
 
-/*
- * Copy the entry at @index into @out.  Entries are freed via kfree_rcu(), so
- * callers must not hold an RCU read-side critical section across the copy;
- * this function opens its own.
- */
-int ipv8_addr_get_at(unsigned int index, struct ipv8_ifaddr *out)
+int ipv8_addr_get_at(const struct net *net, unsigned int index,
+		     struct ipv8_ifaddr *out)
 {
 	struct ipv8_ifaddr *addr;
 	unsigned int i = 0;
 	int err = -ENOENT;
 
-	if (!out)
+	if (!net || !out)
 		return -EINVAL;
 
 	rcu_read_lock();
 	list_for_each_entry_rcu(addr, &ipv8_addr_tbl, list) {
+		if (!net_eq(addr->net, net))
+			continue;
 		if (i == index) {
 			*out = *addr;
 			err = 0;
@@ -133,6 +150,30 @@ int ipv8_addr_get_at(unsigned int index, struct ipv8_ifaddr *out)
 	rcu_read_unlock();
 
 	return err;
+}
+
+void ipv8_addr_flush_net(const struct net *net)
+{
+	struct ipv8_ifaddr *addr, *tmp;
+	unsigned long lock_flags;
+	bool removed = false;
+
+	if (!net)
+		return;
+
+	spin_lock_irqsave(&ipv8_addr_lock, lock_flags);
+	list_for_each_entry_safe(addr, tmp, &ipv8_addr_tbl, list) {
+		if (!net_eq(addr->net, net))
+			continue;
+		list_del_rcu(&addr->list);
+		ipv8_addr_entries--;
+		kfree_rcu(addr, rcu);
+		removed = true;
+	}
+	spin_unlock_irqrestore(&ipv8_addr_lock, lock_flags);
+
+	if (removed)
+		rcu_barrier();
 }
 
 void ipv8_addr_flush(void)

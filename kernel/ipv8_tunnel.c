@@ -24,7 +24,8 @@ static int ipv8_ip4_rcv(struct sk_buff *skb)
 	 */
 	outer = ip_hdr(skb);
 	outer_saddr = outer->saddr;
-	if (!ipv8_fib_has_tunnel_peer(outer_saddr)) {
+	if (!ipv8_fib_has_tunnel_peer(skb->dev ? dev_net(skb->dev) : &init_net,
+				      outer_saddr)) {
 		atomic64_inc(&ipv8_stats.rx_dropped);
 		kfree_skb(skb);
 		return NET_RX_DROP;

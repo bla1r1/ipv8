@@ -20,7 +20,7 @@ static void ipv8_icmp_xmit(struct net *net, struct sk_buff *nskb,
 	int oif;
 
 	rcu_read_lock();
-	rt = ipv8_fib_lookup(daddr_rn, daddr_la);
+	rt = ipv8_fib_lookup(net, daddr_rn, daddr_la);
 	if (!rt) {
 		rcu_read_unlock();
 		kfree_skb(nskb);
@@ -147,7 +147,7 @@ int ipv8_icmp_rcv(struct net *net, struct sk_buff *skb,
 	if (oic->type != ICMP_ECHO)
 		return -ENOENT;
 	rcu_read_lock();
-	if (!ipv8_addr_is_local(iph->daddr_rn, iph->daddr_la, -1)) {
+	if (!ipv8_addr_is_local(net, iph->daddr_rn, iph->daddr_la, -1)) {
 		rcu_read_unlock();
 		return -ENOENT;
 	}

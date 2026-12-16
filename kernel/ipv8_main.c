@@ -233,7 +233,7 @@ int ipv8_rcv_skb(struct sk_buff *skb)
 	}
 
 	rcu_read_lock();
-	rt = ipv8_fib_lookup(iph->daddr_rn, iph->daddr_la);
+	rt = ipv8_fib_lookup(net, iph->daddr_rn, iph->daddr_la);
 	if (!rt) {
 		rcu_read_unlock();
 		ipv8_icmp_send_error(net, skb, iph, hlen, ICMP_DEST_UNREACH,

@@ -50,6 +50,7 @@ enum {
 struct ipv8_route {
 	struct list_head list;		/* RCU-protected FIB chain */
 	struct rcu_head rcu;
+	const struct net *net;		/* owning network namespace */
 	__be32 rn;			/* exact-match route number */
 	__be32 la;			/* local address (IPv4 form) */
 	u8 prefix_len;			/* 0..32 bits of LA matched */
@@ -62,6 +63,7 @@ struct ipv8_route {
 struct ipv8_neigh {
 	struct list_head list;		/* RCU-protected neighbor chain */
 	struct rcu_head rcu;
+	const struct net *net;		/* owning network namespace */
 	__be32 rn;			/* exact-match route number */
 	__be32 la;			/* local address (IPv4 form) */
 	int oif;			/* output ifindex, 0 = any */
@@ -73,6 +75,7 @@ struct ipv8_neigh {
 struct ipv8_ifaddr {
 	struct list_head list;		/* RCU-protected address chain */
 	struct rcu_head rcu;
+	const struct net *net;		/* owning network namespace */
 	__be32 rn;			/* exact-match route number */
 	__be32 la;			/* local address (IPv4 form) */
 	u8 prefix_len;			/* 0..32 bits of LA matched */
@@ -96,43 +99,53 @@ extern struct ipv8_stats ipv8_stats;
 extern struct genl_family ipv8_genl_family;
 
 /* kernel/ipv8_fib.c */
-int ipv8_fib_add(__be32 rn, __be32 la, u8 prefix_len, u8 fwd_mode,
-		 int oif, __be32 gw_la, __be32 tunnel_v4_dst);
-int ipv8_fib_del(__be32 rn, __be32 la, u8 prefix_len);
-struct ipv8_route *ipv8_fib_lookup(__be32 rn, __be32 la);
-int ipv8_fib_get_at(unsigned int index, struct ipv8_route *out);
-bool ipv8_fib_has_tunnel_peer(__be32 peer_v4);
+int ipv8_fib_add(const struct net *net, __be32 rn, __be32 la, u8 prefix_len,
+		 u8 fwd_mode, int oif, __be32 gw_la, __be32 tunnel_v4_dst);
+int ipv8_fib_del(const struct net *net, __be32 rn, __be32 la, u8 prefix_len);
+struct ipv8_route *ipv8_fib_lookup(const struct net *net, __be32 rn, __be32 la);
+int ipv8_fib_get_at(const struct net *net, unsigned int index,
+		    struct ipv8_route *out);
+bool ipv8_fib_has_tunnel_peer(const struct net *net, __be32 peer_v4);
+void ipv8_fib_flush_net(const struct net *net);
 void ipv8_fib_flush(void);
-unsigned int ipv8_fib_count(void);
+unsigned int ipv8_fib_count(const struct net *net);
 
 /* kernel/ipv8_neigh.c */
 int ipv8_neigh_init(void);
 void ipv8_neigh_exit(void);
-int ipv8_neigh_add(__be32 rn, __be32 la, int oif, u32 flags,
-		   const u8 lladdr[ETH_ALEN]);
-int ipv8_neigh_del(__be32 rn, __be32 la, int oif);
-struct ipv8_neigh *ipv8_neigh_lookup(__be32 rn, __be32 la, int oif);
-int ipv8_neigh_get_one(__be32 rn, __be32 la, int oif,
+int ipv8_neigh_add(const struct net *net, __be32 rn, __be32 la, int oif,
+		   u32 flags, const u8 lladdr[ETH_ALEN]);
+int ipv8_neigh_del(const struct net *net, __be32 rn, __be32 la, int oif);
+struct ipv8_neigh *ipv8_neigh_lookup(const struct net *net, __be32 rn,
+				     __be32 la, int oif);
+int ipv8_neigh_get_one(const struct net *net, __be32 rn, __be32 la, int oif,
 		       struct ipv8_neigh *out);
-int ipv8_neigh_get_at(unsigned int index, struct ipv8_neigh *out);
+int ipv8_neigh_get_at(const struct net *net, unsigned int index,
+		      struct ipv8_neigh *out);
+void ipv8_neigh_flush_net(const struct net *net);
 void ipv8_neigh_flush(void);
-unsigned int ipv8_neigh_count(void);
+unsigned int ipv8_neigh_count(const struct net *net);
 
 /* kernel/ipv8_addr.c */
 int ipv8_addr_init(void);
 void ipv8_addr_exit(void);
-int ipv8_addr_add(__be32 rn, __be32 la, u8 prefix_len, int ifindex,
-		  u32 flags);
-int ipv8_addr_del(__be32 rn, __be32 la, u8 prefix_len, int ifindex);
-bool ipv8_addr_is_local(__be32 rn, __be32 la, int ifindex);
-int ipv8_addr_get_at(unsigned int index, struct ipv8_ifaddr *out);
+int ipv8_addr_add(const struct net *net, __be32 rn, __be32 la, u8 prefix_len,
+		  int ifindex, u32 flags);
+int ipv8_addr_del(const struct net *net, __be32 rn, __be32 la, u8 prefix_len,
+		  int ifindex);
+bool ipv8_addr_is_local(const struct net *net, __be32 rn, __be32 la,
+			int ifindex);
+int ipv8_addr_get_at(const struct net *net, unsigned int index,
+		     struct ipv8_ifaddr *out);
+void ipv8_addr_flush_net(const struct net *net);
 void ipv8_addr_flush(void);
-unsigned int ipv8_addr_count(void);
+unsigned int ipv8_addr_count(const struct net *net);
 
 /* kernel/ipv8_dev.c */
 int ipv8_dev_init(void);
 void ipv8_dev_exit(void);
 struct net_device *ipv8_dev_get(struct net *net);
+struct ipv8_stats *ipv8_net_stats(const struct net *net);
 int ipv8_dev_xmit_oif(struct net *net, struct sk_buff *skb, int oif,
 		      __be32 daddr_rn, __be32 daddr_la, bool scrub);
 

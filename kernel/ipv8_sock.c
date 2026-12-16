@@ -150,9 +150,11 @@ static int ipv8_bind(struct socket *sock, ipv8_sockaddr_t *a, int len)
 	 * Binding a locator that is not configured on this host would let an
 	 * unprivileged process impersonate another node's address.
 	 */
-	if ((sin8->sin8_rn || sin8->sin8_la) && ipv8_addr_count() > 0) {
+	if ((sin8->sin8_rn || sin8->sin8_la) &&
+	    ipv8_addr_count(sock_net(sk)) > 0) {
 		rcu_read_lock();
-		local = ipv8_addr_is_local(sin8->sin8_rn, sin8->sin8_la, -1);
+		local = ipv8_addr_is_local(sock_net(sk), sin8->sin8_rn,
+					   sin8->sin8_la, -1);
 		rcu_read_unlock();
 		if (!local &&
 		    !ns_capable(sock_net(sk)->user_ns, CAP_NET_ADMIN))
@@ -257,7 +259,7 @@ static int ipv8_sendmsg(struct socket *sock, struct msghdr *msg, size_t len)
 	if (!is_raw && !isk->bind_port)
 		isk->bind_port = ipv8_new_port();
 	rcu_read_lock();
-	rt = ipv8_fib_lookup(drn, dla);
+	rt = ipv8_fib_lookup(sock_net(sk), drn, dla);
 	if (!rt) {
 		rcu_read_unlock();
 		release_sock(sk);
@@ -464,9 +466,9 @@ static void ipv8_raw_deliver(struct net *net, struct sk_buff *skb,
 			continue;
 		if (isk->bind_la && isk->bind_la != iph->daddr_la)
 			continue;
-		if (!isk->bind_rn && !isk->bind_la && ipv8_addr_count() > 0) {
+		if (!isk->bind_rn && !isk->bind_la && ipv8_addr_count(net) > 0) {
 			rcu_read_lock();
-			local = ipv8_addr_is_local(iph->daddr_rn,
+			local = ipv8_addr_is_local(net, iph->daddr_rn,
 						   iph->daddr_la, -1);
 			rcu_read_unlock();
 			if (!local)
@@ -521,9 +523,9 @@ int ipv8_sock_rcv(struct net *net, struct sk_buff *skb,
 		 * A wildcard socket (no rn/la bound) must not receive transit
 		 * packets addressed to a locator this host does not own.
 		 */
-		if (!isk->bind_rn && !isk->bind_la && ipv8_addr_count() > 0) {
+		if (!isk->bind_rn && !isk->bind_la && ipv8_addr_count(net) > 0) {
 			rcu_read_lock();
-			local = ipv8_addr_is_local(iph->daddr_rn,
+			local = ipv8_addr_is_local(net, iph->daddr_rn,
 						   iph->daddr_la, -1);
 			rcu_read_unlock();
 			if (!local)
